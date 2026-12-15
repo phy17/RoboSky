@@ -1,4 +1,20 @@
-"""HTML for the agent's own screen (/agent) and the human viewer (/view)."""
+"""HTML for the agent's own screen (/agent) and the human viewer (/view).
+
+On both pages a click on the TOP camera is the pointer: it sends ``goto(x,y)`` with x, y in
+0..1000 across that image (TOP_BOX in screen.py: x 0..800, y 36..636 of the 1280 x 720 frame).
+"""
+
+# shared by both pages: screen pixel (of the 1280 x 720 frame) -> goto(x,y) on the TOP camera
+_POINTER_JS = r"""
+const TOP = {x0: 0, y0: 36, x1: 800, y1: 636};
+function gotoAt(img, ev) {
+  const r = img.getBoundingClientRect();
+  const sx = (ev.clientX - r.left) * 1280 / r.width, sy = (ev.clientY - r.top) * 720 / r.height;
+  if (sx < TOP.x0 || sx > TOP.x1 || sy < TOP.y0 || sy > TOP.y1) return null;
+  const x = Math.round((sx - TOP.x0) / (TOP.x1 - TOP.x0) * 1000), y = Math.round((sy - TOP.y0) / (TOP.y1 - TOP.y0) * 1000);
+  return `goto(${x},${y})`;
+}
+"""
 
 AGENT_PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><title>RoboSky cell - agent screen</title>
@@ -25,17 +41,28 @@ async function poll() {
     if (latest !== shown) load(latest);
   } catch (e) {}
 }
-document.addEventListener("keydown", (ev) => {
-  const k = (ev.key || "").toLowerCase();
-  if (!ALLOWED.has(k) || ev.repeat) return;
-  ev.preventDefault();
+function send(k) {
   busy++;
   chain = chain.then(() => fetch("/api/key", {method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({key: k, source: SOURCE})})
     .then(r => r.json()).then(j => { window.__cellLastResult = j; if (j.version) { latest = j.version; load(j.version); } })
     .catch(e => { window.__cellLastResult = {ok: false, error: String(e)}; })
     .finally(() => { busy--; }));
+}
+document.addEventListener("keydown", (ev) => {
+  const k = (ev.key || "").toLowerCase();
+  if (!ALLOWED.has(k) || ev.repeat) return;
+  ev.preventDefault();
+  send(k);
 });
+// the mouse: a click on the TOP camera moves the active gripper's dot there
+screen.addEventListener("mousedown", (ev) => {
+  const k = gotoAt(screen, ev);
+  if (!k) return;
+  ev.preventDefault();
+  send(k);
+});
+__POINTER_JS__
 // True once every pressed key has been executed and the newest frame is on screen.
 window.__cellIdle = () => busy === 0 && shown === latest;
 setInterval(poll, 200);
@@ -70,8 +97,8 @@ const ALLOWED = new Set(["1","2","w","a","s","d","r","f","q","e","g","o","h"]);
 const img = document.getElementById("screen"), log = document.getElementById("log");
 let shown = -1, since = 0;
 document.getElementById("hint").textContent = CONTROL
-  ? "Takeover ON: your keys preempt the agent for a few seconds."
-  : "Read-only mirror of the agent's screen. Add ?control=1 to the URL to take over with the keyboard.";
+  ? "Takeover ON: your keys (and clicks on the top camera = goto) preempt the agent for a few seconds."
+  : "Read-only mirror of the agent's screen. Add ?control=1 to the URL to take over with the keyboard and mouse.";
 const post = (p, b) => fetch(p, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(Object.assign({source: "human-viewer"}, b || {}))});
 document.getElementById("estop").onclick = () => post("/api/estop");
 document.getElementById("resume").onclick = () => post("/api/resume");
@@ -82,6 +109,11 @@ if (CONTROL) document.addEventListener("keydown", (ev) => {
   if (!ALLOWED.has(k) || ev.repeat) return;
   ev.preventDefault(); post("/api/key", {key: k});
 });
+if (CONTROL) img.addEventListener("mousedown", (ev) => {
+  const k = gotoAt(img, ev);
+  if (k) { ev.preventDefault(); post("/api/key", {key: k}); }
+});
+__POINTER_JS__
 function add(e) {
   const d = document.createElement("div");
   const t = new Date(e.t * 1000).toLocaleTimeString();
@@ -100,3 +132,6 @@ async function tick() {
 setInterval(tick, 300); tick();
 </script></body></html>
 """
+
+AGENT_PAGE = AGENT_PAGE.replace("__POINTER_JS__", _POINTER_JS)
+VIEW_PAGE = VIEW_PAGE.replace("__POINTER_JS__", _POINTER_JS)

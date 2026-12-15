@@ -12,19 +12,25 @@
     GET  /api/state        status + privileged ground truth (for the oracle and logs)
     GET  /api/keys         the key table
     GET  /api/log?since=n  event log (keys, results, agent narration)
-    POST /api/key          {"key": "w", "source": "agent"}
-    POST /api/step         {"keys": "w*3 a g", "source": "agent"}
+    POST /api/key          {"key": "w", "source": "agent"}   (also {"key": "goto(412,233)"})
+    POST /api/step         {"keys": "2 goto(412,233) f*10 g r*9", "source": "agent",
+                            "frame": {"w": 960, "q": 70}}   (optional: the new frame, base64,
+                                                             in the reply - saves a round trip)
     POST /api/reset        {"seed": 3}
     POST /api/estop | /api/resume
     POST /api/say          {"text": "...", "source": "agent"}  (narration for viewers)
 
 Safety: an E-stop refuses every motion key until /api/resume. A key from a human viewer
 gives the human control for ``human_override_s`` seconds; agent keys are refused meanwhile
-(Opensky's "the user reached for the mouse" rule). The server binds to 127.0.0.1 by default;
-reach it through an SSH tunnel, since it is unauthenticated.
+(Opensky's "the user reached for the mouse" rule). Both take effect BETWEEN the keys of a
+batch that is already running, not only at the next batch. A batch also stops after a key
+whose result is a surprise (a refusal, or a grasp that caught nothing), because the keys
+after it were planned assuming it worked. The server binds to 127.0.0.1 by default; reach it
+through an SSH tunnel, since it is unauthenticated.
 """
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -38,11 +44,12 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
-from .keys import KEY_TABLE, KeyParseError, key_table_json, parse_key_sequence
+from .keys import KEY_TABLE, POINTER_HELP, POINTER_RANGE, KeyParseError, compress_keys, goto_target, key_table_json, parse_key_sequence
 from .pages import AGENT_PAGE, VIEW_PAGE
 from .screen import compose_screen, encode_jpeg
 
 LEGEND = "1/2 select L/R arm   w a s d move   r/f up/down   q/e rotate   g grasp   o open   h home"
+POINTER_LEGEND = LEGEND + "   goto(x,y) / click: move the dot there"
 
 
 class CellRuntime:
@@ -59,6 +66,12 @@ class CellRuntime:
         self.human_until = 0.0
         self.last_result = {"ok": True, "text": "ready - press keys to act"}
         self.episode_started = time.time()
+        self.pointer = callable(getattr(backend, "goto", None))
+        self.legend = POINTER_LEGEND if self.pointer else LEGEND
+        # set from the HTTP thread the moment E-STOP is pressed, checked between the keys of
+        # a running batch (the runtime thread is busy with that batch, so a queued command
+        # alone would only take effect after it)
+        self._abort = threading.Event()
         self._q: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self._frame = b""
@@ -128,7 +141,8 @@ class CellRuntime:
         prog = obs.get("progress", {})
         banner = "TASK DONE" if prog.get("success") else ("E-STOP" if self.estopped else "")
         im = compose_screen(obs, task=self.task, active_arm=self.active_arm, step=self.step,
-                            last_result=self.last_result, keys_legend=LEGEND, banner=banner)
+                            last_result=self.last_result, keys_legend=self.legend, banner=banner,
+                            rulers=self.pointer)
         frame = encode_jpeg(im, self.jpeg_quality)
         state = {
             "version": self.version + 1,
@@ -186,49 +200,78 @@ class CellRuntime:
         return st
 
     # -- commands (run on the runtime thread) -------------------------------------
+    def _interrupted(self, is_human: bool) -> str | None:
+        if self.estopped or self._abort.is_set():
+            return "estop"
+        if not is_human and time.time() < self.human_until:
+            return "human_control"
+        return None
+
+    def _apply_key(self, k: str) -> tuple[str, dict]:
+        target = goto_target(k)
+        if target is not None:
+            label = f"GOTO({target[0]},{target[1]})"
+            if not self.pointer:
+                return label, {"ok": False, "msg": "this cell has no pointer; use w/a/s/d"}
+            return label, self.backend.goto(self.active_arm, *target)
+        token = KEY_TABLE[k][0]
+        if token == "SELECT_LEFT":
+            self.active_arm = "left"
+            return token, {"ok": True, "msg": "LEFT arm active"}
+        if token == "SELECT_RIGHT":
+            self.active_arm = "right"
+            return token, {"ok": True, "msg": "RIGHT arm active"}
+        return token, self.backend.apply(token, self.active_arm)
+
     def _do_keys(self, keys: list[str], source: str) -> dict:
-        now = time.time()
         is_human = source.startswith("human")
-        if self.estopped:
-            self.last_result = {"ok": False, "text": "REFUSED: E-STOP is active (resume first)"}
+        refused = self._interrupted(is_human)
+        if refused:
+            why = "E-STOP is active (resume first)" if refused == "estop" else "a human operator has control right now"
+            self.last_result = {"ok": False, "text": f"REFUSED: {why}"}
             self._render()
-            return {"ok": False, "executed": [], "refused": "estop"}
-        if not is_human and now < self.human_until:
-            self.last_result = {"ok": False, "text": "REFUSED: a human operator has control right now"}
-            self._render()
-            return {"ok": False, "executed": [], "refused": "human_control"}
+            return {"ok": False, "executed": [], "refused": refused}
         if is_human:
-            self.human_until = now + self.human_override_s
-        executed, msgs, ok, key_ms = [], [], True, []
-        for k in keys:
-            token = KEY_TABLE[k][0]
+            self.human_until = time.time() + self.human_override_s
+        executed, msgs, ok, key_ms, stopped, halted = [], [], True, [], None, False
+        for i, k in enumerate(keys):
+            if i and (refused := self._interrupted(is_human)):  # E-STOP / takeover mid-batch
+                ok, stopped = False, refused
+                msgs.append("STOPPED: " + ("E-STOP pressed" if refused == "estop" else "a human operator took control"))
+                break
             t_key = time.perf_counter()
-            if token == "SELECT_LEFT":
-                self.active_arm, res = "left", {"ok": True, "msg": "LEFT arm active"}
-            elif token == "SELECT_RIGHT":
-                self.active_arm, res = "right", {"ok": True, "msg": "RIGHT arm active"}
-            else:
-                res = self.backend.apply(token, self.active_arm)
+            token, res = self._apply_key(k)
             key_ms.append(round((time.perf_counter() - t_key) * 1000, 1))
             if res.get("ok"):
                 executed.append(token)
                 self.step += 1
                 msgs.append(res.get("msg", ""))
-                if self.record_dir and k is not keys[-1]:
+                halted = bool(res.get("halt"))
+                if halted and i < len(keys) - 1:
+                    stopped = "surprise"
+                    msgs[-1] += f" (batch stopped: {len(keys) - 1 - i} later key(s) not pressed)"
+                if self.record_dir and i < len(keys) - 1:
                     self.last_result = {"ok": True, "text": f"{token} -> {res.get('msg', '')}"}
                     self._render()
+                if stopped:
+                    break
             else:
                 ok = False
                 msgs.append(f"REFUSED {token}: {res.get('msg', '')}")
                 break
         tail = msgs[-1] if msgs else ""
-        text = f"{len(executed)} key(s) {' '.join(executed)}" + (f" -> {tail}" if tail else "")
+        text = f"{len(executed)} key(s) {compress_keys(executed)}" + (f" -> {tail}" if tail else "")
         self.last_result = {"ok": ok, "text": text}
         t_render = time.perf_counter()
         self._render()
         timing = {"keys_ms": key_ms, "render_ms": round((time.perf_counter() - t_render) * 1000, 1)}
         self._log(source, "keys", text, keys=keys, executed=executed, ok=ok, step=self.step, timing=timing)
-        return {"ok": ok, "executed": executed, "messages": msgs, "result_line": text, "timing": timing}
+        out = {"ok": ok, "executed": executed, "messages": msgs, "result_line": text, "timing": timing}
+        if stopped:
+            out["stopped"] = stopped
+        if halted:  # the last key run was a surprise; a client sending one key at a time stops here
+            out["halt"] = True
+        return out
 
     def _do_reset(self, seed) -> dict:
         self.backend.reset(seed)
@@ -242,6 +285,8 @@ class CellRuntime:
 
     def _do_estop(self, on: bool, source: str) -> dict:
         self.estopped = on
+        if not on:
+            self._abort.clear()
         if on and hasattr(self.backend, "hold"):
             self.backend.hold()
         self.last_result = {"ok": not on, "text": "E-STOP pressed - motion refused" if on else "resumed"}
@@ -250,19 +295,33 @@ class CellRuntime:
         return {"ok": True, "estopped": on}
 
     # -- public API (any thread) ----------------------------------------------------
-    def press(self, keys, source: str = "agent") -> dict:
+    def press(self, keys, source: str = "agent", frame: dict | None = None) -> dict:
+        """Run a key batch. ``frame={"w": 960, "q": 70}`` adds the resulting screen (base64 JPEG)
+        to the reply, so an agent needs no separate capture before its next turn."""
         parsed = parse_key_sequence(keys)
         if not parsed:
             raise KeyParseError("no keys given")
+        if str(source).startswith("human"):
+            # the operator reached for the keyboard: a running agent batch stops at its next key
+            self.human_until = max(self.human_until, time.time() + self.human_override_s)
         res = self.call(self._do_keys, parsed, source)
-        res["version"] = self.version
-        res["step"] = self.step
+        with self._lock:
+            st = self._state
+            res["version"] = self.version
+        res["step"] = st.get("step", self.step)
+        res["success"] = bool(st.get("success"))
+        res["progress"] = st.get("progress", {})
+        if frame:
+            jpg, ver = self.frame_scaled(max(320, min(int(frame.get("w", 960)), 1280)), max(30, min(int(frame.get("q", 70)), 95)))
+            res["frame"] = {"mime": "image/jpeg", "base64": base64.b64encode(jpg).decode("ascii"), "version": ver}
         return res
 
     def reset(self, seed=None) -> dict:
         return self.call(self._do_reset, seed)
 
     def estop(self, on: bool = True, source: str = "human") -> dict:
+        if on:
+            self._abort.set()  # immediately, even while a batch is running
         return self.call(self._do_estop, on, source)
 
     def say(self, text: str, source: str = "agent") -> None:
@@ -320,7 +379,8 @@ def _handler(rt: CellRuntime):
                 elif u.path == "/api/state":
                     self._json(rt.state(privileged=q.get("privileged", ["1"])[0] != "0"))
                 elif u.path == "/api/keys":
-                    self._json({"keys": key_table_json(), "legend": LEGEND})
+                    self._json({"keys": key_table_json(), "legend": rt.legend,
+                                "pointer": {"syntax": "goto(x,y)", "range": POINTER_RANGE, "help": POINTER_HELP} if rt.pointer else None})
                 elif u.path == "/api/log":
                     self._json({"events": rt.events_since(int(q.get("since", ["0"])[0] or 0))})
                 else:
@@ -336,7 +396,8 @@ def _handler(rt: CellRuntime):
                 if u.path == "/api/key":
                     self._json(rt.press([str(body.get("key", ""))], src))
                 elif u.path == "/api/step":
-                    self._json(rt.press(body.get("keys", ""), src))
+                    frame = body.get("frame")
+                    self._json(rt.press(body.get("keys", ""), src, frame=frame if isinstance(frame, dict) else None))
                 elif u.path == "/api/reset":
                     self._json(rt.reset(body.get("seed")))
                 elif u.path == "/api/estop":

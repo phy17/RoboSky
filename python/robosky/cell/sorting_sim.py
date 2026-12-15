@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .keys import STEP_M, YAW_STEP_DEG
+from .keys import POINTER_RANGE, STEP_M, YAW_STEP_DEG
 
 TOP_W, TOP_H = 640, 480
 M_PER_PX = 0.002
@@ -46,10 +46,24 @@ GRID_X = (-0.16, 0.0, 0.16)
 GRID_Y = (0.28, 0.44)
 PART_HALF = (0.026, 0.016)         # half length / half width of a part
 ARM_COLORS = {"left": (64, 156, 255), "right": (255, 140, 60)}
+LOW_TRAVEL_Z = 0.08                # below this height a goto may only make a short correction
+LOW_TRAVEL_MAX_M = 0.06            # (a long move this low would sweep parts off the table)
 
 
 def world_to_px(x: float, y: float, scale: float = 1.0) -> tuple[float, float]:
     return ((x - X0) / M_PER_PX * scale, (Y_TOP - y) / M_PER_PX * scale)
+
+
+def world_to_panel(x: float, y: float) -> list[int]:
+    """Table point -> goto coordinates (0..1000 across the TOP camera image)."""
+    u, v = world_to_px(x, y)
+    return [round(u / TOP_W * POINTER_RANGE), round(v / TOP_H * POINTER_RANGE)]
+
+
+def panel_to_world(px: float, py: float) -> np.ndarray:
+    """goto coordinates -> table point (the top camera is orthographic here)."""
+    u, v = px / POINTER_RANGE * TOP_W, py / POINTER_RANGE * TOP_H
+    return np.array([X0 + u * M_PER_PX, Y_TOP - v * M_PER_PX])
 
 
 @dataclass
@@ -76,7 +90,9 @@ class SortingSim:
     """Task 1 stand-in. ``apply(token, arm)`` executes one action unit and reports."""
 
     name = "sorting_sim"
-    task = "Sort the parts: put every CLEAN part into the BLUE box and every DIRTY (stained) part into the RED box."
+    task = ("Sort the parts: put every CLEAN part into the BLUE box and every DIRTY (stained) part into the RED box. "
+            "Every part has one small round GREY HOLE near one end - that hole is not a stain; "
+            "dirty parts carry BROWN blotches.")
 
     def __init__(self, seed: int | None = 0):
         self.seed = seed
@@ -125,19 +141,49 @@ class SortingSim:
         if token not in dirs:
             return {"ok": False, "msg": f"unsupported token {token}"}
         target = arm.ee + np.array(dirs[token])
+        # at the table / at the top a further f / r is a harmless no-op, not a refusal, so
+        # "f*10 g" works from any height instead of stopping the batch before the grasp
         if target[2] < Z_MIN - 1e-9:
-            return {"ok": False, "msg": "blocked: gripper is already at the table"}
+            return {"ok": True, "msg": f"{arm_name} gripper at the table ({arm.ee[2] * 100:.0f} cm)"}
         if target[2] > Z_MAX + 1e-9:
-            return {"ok": False, "msg": "blocked: gripper is at its highest point"}
-        r = float(np.linalg.norm(target[:2] - BASES[arm_name]))
-        if not (REACH[0] <= r <= REACH[1]):
-            return {"ok": False, "msg": f"blocked: out of reach for the {arm_name.upper()} arm"}
-        other = self.arms["right" if arm_name == "left" else "left"]
-        if float(np.linalg.norm(target[:2] - other.ee[:2])) < ARM_GUARD_M and min(target[2], other.ee[2]) < 0.18:
-            return {"ok": False, "msg": "blocked: too close to the other arm"}
+            return {"ok": True, "msg": f"{arm_name} gripper at its highest point ({arm.ee[2] * 100:.0f} cm)"}
+        why = self._blocked(arm_name, target)
+        if why:
+            return {"ok": False, "msg": why}
         arm.ee = target
         self._carry(arm)
         return {"ok": True, "msg": f"{arm_name} gripper at height {arm.ee[2] * 100:.0f} cm"}
+
+    def _blocked(self, arm_name: str, target: np.ndarray) -> str | None:
+        r = float(np.linalg.norm(target[:2] - BASES[arm_name]))
+        if not (REACH[0] <= r <= REACH[1]):
+            return f"blocked: out of reach for the {arm_name.upper()} arm"
+        other = self.arms["right" if arm_name == "left" else "left"]
+        if float(np.linalg.norm(target[:2] - other.ee[:2])) < ARM_GUARD_M and min(target[2], other.ee[2]) < 0.18:
+            return "blocked: too close to the other arm"
+        return None
+
+    def goto(self, arm_name: str, px: float, py: float) -> dict:
+        """Pointer move: put the gripper's dot on goto point (px, py), keeping its height.
+
+        The path is checked every centimetre (reach, other arm), so a goto is refused exactly
+        where the equivalent run of w/a/s/d keys would have been.
+        """
+        arm = self.arms[arm_name]
+        goal = np.array([*panel_to_world(px, py), arm.ee[2]])
+        dist = float(np.linalg.norm(goal[:2] - arm.ee[:2]))
+        if dist > LOW_TRAVEL_MAX_M and arm.ee[2] < LOW_TRAVEL_Z - 1e-9:
+            return {"ok": False, "msg": f"blocked: gripper is low ({arm.ee[2] * 100:.0f} cm); raise it (r) before a "
+                                        f"{dist * 100:.0f} cm goto, or it would sweep the table"}
+        n = max(1, math.ceil(dist / 0.01))
+        start = arm.ee.copy()
+        for k in range(1, n + 1):
+            why = self._blocked(arm_name, start + (goal - start) * (k / n))
+            if why:
+                return {"ok": False, "msg": f"{why} (goto stopped before moving)"}
+        arm.ee = goal
+        self._carry(arm)
+        return {"ok": True, "msg": f"{arm_name} gripper moved {dist * 100:.0f} cm, height {arm.ee[2] * 100:.0f} cm"}
 
     def _carry(self, arm: Arm) -> None:
         if arm.holding is not None:
@@ -158,7 +204,8 @@ class SortingSim:
                 best.held_by, best.in_box = arm.name, None
                 best.xy = arm.ee[:2].copy()
                 return {"ok": True, "msg": "grasped a part"}
-        return {"ok": True, "msg": "grasp caught nothing; gripper reopened"}
+        # "halt": the rest of the batch (lift, carry, release) assumed this grasp worked
+        return {"ok": True, "halt": True, "msg": "grasp caught nothing; gripper reopened"}
 
     def _release(self, arm: Arm) -> dict:
         if not arm.closed:
@@ -198,14 +245,16 @@ class SortingSim:
         return {
             "step_m": STEP_M,
             "grasp_z": GRASP_Z,
+            "floor_z": Z_MIN,
             "carry_z": 0.12,
+            "low_travel_z": LOW_TRAVEL_Z,
             "key_world_dirs": {"w": [0, 1], "s": [0, -1], "a": [-1, 0], "d": [1, 0]},
             "bases": {n: b.tolist() for n, b in BASES.items()},
-            "boxes": {n: {"center": c.tolist(), "half": h.tolist()} for n, (c, h) in BOXES.items()},
+            "boxes": {n: {"center": c.tolist(), "half": h.tolist(), "panel": world_to_panel(*c)} for n, (c, h) in BOXES.items()},
             "target_box": {"clean": "blue", "dirty": "red"},
             "parts": [
                 {"id": p.pid, "kind": p.kind, "xy": [round(float(v), 4) for v in p.xy], "z": 0.0,
-                 "held_by": p.held_by, "in_box": p.in_box}
+                 "panel": world_to_panel(*p.xy), "held_by": p.held_by, "in_box": p.in_box}
                 for p in self.parts
             ],
         }

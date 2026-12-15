@@ -3,8 +3,8 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { spawn, execFileSync } = require("node:child_process");
 
-const { KEY_TABLE, parseKeySequence, netMove } = require("../src/cell-keys");
-const { extractJson, ChatVLM } = require("../src/vlm-client");
+const { KEY_TABLE, parseKeySequence, netMove, compressKeys, gotoTarget } = require("../src/cell-keys");
+const { extractJson, completedKeys, ChatVLM } = require("../src/vlm-client");
 const { ScreenAgent, systemPrompt } = require("../src/screen-agent");
 const { HttpScreen } = require("../src/cell-screens");
 const { OraclePolicy } = require("../src/oracle-policy");
@@ -15,8 +15,89 @@ test("key sequences expand, validate and refuse whole batches", () => {
   assert.deepEqual(parseKeySequence("1 w*3 a"), ["1", "w", "w", "w", "a"]);
   assert.deepEqual(parseKeySequence(["MV_FWD", "grasp", "O"]), ["w", "g", "o"]);
   assert.deepEqual(parseKeySequence(""), []);
-  for (const bad of ["w x", "w*0", "w*11", "w*5 a*5 d*5", "w+"]) assert.throws(() => parseKeySequence(bad), Error, bad);
+  for (const bad of ["w x", "w*0", "w*11", "w*10 a*10 d*10 s*3", "w+"]) assert.throws(() => parseKeySequence(bad), Error, bad);
   assert.deepEqual(netMove(["w", "s", "d", "d", "g"]), { x: 2, y: 0, z: 0, moves: 4 });
+});
+
+test("goto items parse like the Python cell's parser", () => {
+  const cases = ["2 goto(412, 233) f*2 g", "CLICK(0.4 999.5),w", "goto(2.5,7.5) o", "goto(412,233", "goto(1001,3)", "goto(1,2)*3", "w*10 a*10 d*10 s*3", "1 r*3 goto(9,9) f*10 g r*9"];
+  const js = cases.map((c) => {
+    try {
+      return parseKeySequence(c);
+    } catch {
+      return "ERR";
+    }
+  });
+  const code = `import json,sys; sys.path.insert(0,'python'); from robosky.cell.keys import parse_key_sequence as p, KeyParseError as E
+out=[]
+for c in json.loads(sys.argv[1]):
+    try: out.append(p(c))
+    except E: out.append("ERR")
+print(json.dumps(out))`;
+  const py = JSON.parse(execFileSync("python3", ["-c", code, JSON.stringify(cases)], { cwd: ROOT }).toString());
+  assert.deepEqual(js, py);
+  assert.deepEqual(gotoTarget("goto(4,5)"), [4, 5]);
+  assert.equal(gotoTarget("w"), null);
+  assert.equal(compressKeys(["2", "goto(1,2)", "f", "f", "f", "g", "goto(1,2)", "goto(1,2)"]), "2 goto(1,2) f*3 g goto(1,2) goto(1,2)");
+});
+
+test("completedKeys only reports a finished keys string", () => {
+  assert.equal(completedKeys('{"keys": "goto(4'), null);
+  assert.equal(completedKeys('{"keys": "goto(4,5) f*10 g", "sa'), "goto(4,5) f*10 g");
+  assert.equal(completedKeys('{"say": "x \\"keys\\"", "keys": "w\\"'), null);
+  assert.equal(completedKeys('{"say": "ok", "keys": "", "done": tr'), "");
+});
+
+function sseResponse(chunks, { delayMs = 0 } = {}) {
+  const enc = new TextEncoder();
+  const body = new ReadableStream({
+    async start(ctrl) {
+      for (const c of chunks) {
+        if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+        ctrl.enqueue(enc.encode(c));
+      }
+      ctrl.close();
+    },
+  });
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
+const sse = (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+
+test("ChatVLM streaming fires onKeys before the reply is finished", async () => {
+  const parts = ['{"keys": "goto(10,', '20) f*10 g", ', '"say": "picking the ', 'white part", "done": false}'];
+  let sentBody;
+  const fetchFn = async (url, init) => {
+    sentBody = JSON.parse(init.body);
+    return sseResponse([...parts.map(sse), `data: ${JSON.stringify({ choices: [], usage: { total_tokens: 7 } })}\n\n`, "data: [DONE]\n\n"], { delayMs: 15 });
+  };
+  const vlm = new ChatVLM({ provider: "openai", model: "m", apiKey: "k", stream: true, fetchFn });
+  let keysSeen = null;
+  let keysAtChunk = null;
+  const r = await vlm.decide({
+    system: "s",
+    text: "t",
+    onKeys: (k) => {
+      keysSeen = k;
+      keysAtChunk = Date.now();
+    },
+  });
+  assert.equal(sentBody.stream, true);
+  assert.deepEqual(sentBody.stream_options, { include_usage: true });
+  assert.equal(keysSeen, "goto(10,20) f*10 g");
+  assert.ok(r.keysMs !== null && r.keysMs < r.ms, `keys at ${r.keysMs} ms, reply done at ${r.ms} ms`);
+  assert.ok(keysAtChunk);
+  assert.equal(r.json.say, "picking the white part");
+  assert.deepEqual(r.usage, { total_tokens: 7 });
+});
+
+test("ChatVLM falls back to a plain JSON body when the server does not stream", async () => {
+  const fetchFn = async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"keys":"w","done":false}' } }] }));
+  const vlm = new ChatVLM({ provider: "local", model: "m", stream: true, fetchFn });
+  let fired = false;
+  const r = await vlm.decide({ system: "s", text: "t", onKeys: () => (fired = true) });
+  assert.equal(r.json.keys, "w");
+  assert.equal(fired, false);
 });
 
 test("JS key table matches the Python cell's table", () => {
@@ -127,9 +208,81 @@ test("an operator stop drops the late model reply", async () => {
 });
 
 test("system prompt carries the task and the full key table", () => {
-  const p = systemPrompt("Sort parts");
-  assert.match(p, /TASK: Sort parts/);
-  for (const k of Object.keys(KEY_TABLE)) assert.ok(p.includes(KEY_TABLE[k][0]));
+  for (const opts of [{}, { pointer: true }, { pointer: true, keysFirst: true }]) {
+    const p = systemPrompt("Sort parts", opts);
+    assert.match(p, /TASK: Sort parts/);
+    for (const k of Object.keys(KEY_TABLE)) assert.ok(p.includes(KEY_TABLE[k][0]));
+  }
+  assert.doesNotMatch(systemPrompt("t"), /goto\(/);
+  assert.match(systemPrompt("t", { pointer: true }), /goto\(x,y\)[\s\S]*RULERS|RULERS[\s\S]*goto\(x,y\)/);
+  const kf = systemPrompt("t", { pointer: true, keysFirst: true });
+  assert.ok(kf.indexOf('{"keys"') >= 0 && kf.indexOf('{"keys"') < kf.lastIndexOf('"say"'));
+});
+
+test("the agent presses early keys while the model is still replying, and reuses the step's frame", async () => {
+  const events = [];
+  let captures = 0;
+  const screen = {
+    kind: "http",
+    said: [],
+    async capture() {
+      captures++;
+      return { mime: "image/jpeg", base64: "AAAA", hash: "c", ms: 1 };
+    },
+    async press(keys, opts) {
+      events.push(["press", keys.join(" "), opts && opts.withFrame]);
+      return { ok: true, executed: keys, result_line: "ok", ms: 1, success: events.filter((e) => e[0] === "press").length >= 2, frame: { mime: "image/jpeg", base64: "BBBB", hash: "f", ms: 0 } };
+    },
+    async state() {
+      throw new Error("not needed: the step reply carries success");
+    },
+    say(t) {
+      this.said.push(t);
+    },
+  };
+  const policy = {
+    name: "streamer",
+    decide: async ({ onKeys, image }) => {
+      events.push(["decide-start", image.base64]);
+      onKeys("goto(1,2) g");
+      await new Promise((r) => setTimeout(r, 20));
+      events.push(["decide-end"]);
+      return { json: { keys: "goto(1,2) g", say: "go", done: false }, ms: 20, keysMs: 1 };
+    },
+  };
+  const s = await new ScreenAgent({ screen, policy, task: "t", maxTurns: 5, pointer: true, keysFirst: true }).run();
+  assert.equal(s.status, "success");
+  assert.equal(s.earlyTurns, 2);
+  assert.equal(captures, 1, "only the first turn captures; later turns use the frame from the step reply");
+  assert.deepEqual(events.slice(0, 3), [["decide-start", "AAAA"], ["press", "goto(1,2) g", true], ["decide-end"]]);
+  assert.deepEqual(events[3], ["decide-start", "BBBB"]);
+});
+
+test("pointer oracle sorts all six parts in six turns through HTTP", { timeout: 60000 }, async () => {
+  const proc = spawn("python3", [path.join(ROOT, "scripts/run_cell.py"), "--port", "0", "--seed", "5"], { stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    const port = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("cell did not start")), 15000);
+      proc.stdout.on("data", (d) => {
+        buf += d.toString();
+        const m = /http:\/\/[\d.]+:(\d+)/.exec(buf);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+    });
+    const screen = new HttpScreen({ cellUrl: `http://127.0.0.1:${port}` });
+    await screen.open();
+    assert.equal(screen.pointer, true);
+    const agent = new ScreenAgent({ screen, policy: new OraclePolicy({ client: screen, pointer: true }), task: "sort", maxTurns: 20 });
+    const s = await agent.run();
+    assert.equal(s.status, "success");
+    assert.equal(s.turns, 6);
+  } finally {
+    proc.kill();
+  }
 });
 
 test("oracle sorts all parts in the zero-GPU sim through HTTP keys", { timeout: 60000 }, async () => {

@@ -4,6 +4,10 @@
  *
  *   # scripted oracle (privileged state, no model) - checks the cell end to end
  *   node scripts/screen_agent.js --cell http://127.0.0.1:8780 --policy oracle
+ *   node scripts/screen_agent.js --policy oracle --pointer-oracle --point-noise 20   # goto action space
+ *
+ *   # OpenAI, fast mode: streamed keys-first replies, keys pressed as soon as they are complete
+ *   node scripts/screen_agent.js --provider openai --model gpt-6.1-terra --fast
  *
  *   # Qwen via Alibaba Cloud Model Studio, reading the cell screen directly
  *   DASHSCOPE_API_KEY=... node scripts/screen_agent.js --provider dashscope --model qwen3-vl-plus
@@ -12,7 +16,12 @@
  *   node scripts/screen_agent.js --provider local --api-url http://127.0.0.1:8000/v1/chat/completions \
  *        --model Qwen4-35B-A3B --screen chrome
  *
- * Keys are never put on the command line; they come from the provider's environment variable.
+ * Options: --fast (= --stream --keys-first), --no-pointer (keys only, even if the cell has
+ * goto), --no-early (stream, but press only after the full reply), --image-width/--image-quality,
+ * --max-turns, --time-limit, --reset-seed, --save-frames, --quiet.
+ *
+ * Keys are never put on the command line; they come from the provider's environment variable,
+ * or from a .env file in the repository root (git-ignored), e.g. OPENAI_API_KEY=...
  */
 
 const fs = require("node:fs");
@@ -21,6 +30,19 @@ const { HttpScreen, CdpScreen } = require("../src/cell-screens");
 const { ChatVLM } = require("../src/vlm-client");
 const { OraclePolicy } = require("../src/oracle-policy");
 const { ScreenAgent } = require("../src/screen-agent");
+
+function loadDotEnv() {
+  const file = path.join(__dirname, "..", ".env");
+  if (!fs.existsSync(file)) return;
+  if (typeof process.loadEnvFile === "function") {
+    process.loadEnvFile(file); // never overrides variables that are already set
+    return;
+  }
+  for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, "$2");
+  }
+}
 
 function parseArgs(argv) {
   const out = {};
@@ -38,12 +60,35 @@ function parseArgs(argv) {
   return out;
 }
 
+function makePolicy(args, screen) {
+  if ((args.policy || "model") === "oracle") {
+    return new OraclePolicy({
+      client: screen,
+      pointer: Boolean(args["pointer-oracle"]),
+      pointNoise: Number(args["point-noise"] || 0),
+      seed: Number(args["noise-seed"] || 1),
+    });
+  }
+  const provider = args.provider || "local";
+  const keyEnv = args["api-key-env"];
+  return new ChatVLM({
+    provider,
+    model: args.model,
+    apiUrl: args["api-url"],
+    apiKey: keyEnv ? process.env[keyEnv] || "" : undefined,
+    maxTokens: args["max-tokens"] ? Number(args["max-tokens"]) : undefined,
+    extra: args["extra-json"] ? JSON.parse(args["extra-json"]) : {},
+    stream: Boolean(args.fast || args.stream),
+  });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log(fs.readFileSync(__filename, "utf8").split("*/")[0]);
     return;
   }
+  loadDotEnv();
   const cellUrl = args.cell || "http://127.0.0.1:8780";
   const screenKind = args.screen || "http";
   const imageWidth = Number(args["image-width"] || 960); // what the model sees; the cell renders 1280x720
@@ -57,21 +102,7 @@ async function main() {
   if (args["reset-seed"] !== undefined) await screen.reset(Number(args["reset-seed"]));
   const st = await screen.state({ privileged: false });
   const task = args.task || st.task;
-
-  let policy;
-  if ((args.policy || "model") === "oracle") policy = new OraclePolicy({ client: screen });
-  else {
-    const provider = args.provider || "local";
-    const keyEnv = args["api-key-env"];
-    policy = new ChatVLM({
-      provider,
-      model: args.model,
-      apiUrl: args["api-url"],
-      apiKey: keyEnv ? process.env[keyEnv] || "" : undefined,
-      maxTokens: args["max-tokens"] ? Number(args["max-tokens"]) : undefined,
-      extra: args["extra-json"] ? JSON.parse(args["extra-json"]) : {},
-    });
-  }
+  const policy = makePolicy(args, screen);
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const runDir = args["run-dir"] || path.join("runs", `${stamp}_${policy.name.replace(/[^\w.-]+/g, "_")}`);
@@ -80,6 +111,9 @@ async function main() {
     screen,
     policy,
     task,
+    pointer: args["no-pointer"] ? false : screen.pointer,
+    keysFirst: Boolean(args.fast || args["keys-first"]),
+    earlyPress: !args["no-early"],
     maxTurns: Number(args["max-turns"] || 150),
     timeLimitS: Number(args["time-limit"] || 1800),
     tracePath: path.join(runDir, "trace.jsonl"),
@@ -88,9 +122,10 @@ async function main() {
       if (args.quiet) return;
       if (row.summary) return;
       if (row.error || row.parse_error) console.log(`t${row.turn} ! ${row.error || row.parse_error}`);
-      else if (row.keys)
-        console.log(`t${row.turn} model ${(row.model_ms / 1000).toFixed(2)}s  keys "${row.keys.join(" ")}"  -> ${row.result}${row.say ? `   | ${row.say}` : ""}`);
-      else if (row.done) console.log(`t${row.turn} done claimed (verified: ${row.verified})`);
+      else if (row.keys) {
+        const lat = `model ${(row.model_ms / 1000).toFixed(2)}s${row.early ? ` (keys at ${(row.keys_ms / 1000).toFixed(2)}s)` : ""}`;
+        console.log(`t${row.turn} ${lat}  keys "${row.keys}"  -> ${row.result}${row.say ? `   | ${row.say}` : ""}`);
+      } else if (row.done) console.log(`t${row.turn} done claimed (verified: ${row.verified})`);
     },
   });
 
@@ -107,7 +142,7 @@ async function main() {
     }
   });
 
-  console.log(`[robosky-agent] cell ${cellUrl} | screen ${screen.kind} | policy ${policy.name} | run ${runDir}`);
+  console.log(`[robosky-agent] cell ${cellUrl} | screen ${screen.kind} | policy ${policy.name} | pointer ${agent.pointer} | fast ${Boolean(args.fast)} | run ${runDir}`);
   console.log(`[robosky-agent] task: ${task}`);
   const summary = await agent.run();
   const final = await screen.state({ privileged: false }).catch(() => null);
@@ -117,7 +152,11 @@ async function main() {
   await screen.close();
 }
 
-main().catch((e) => {
-  console.error(e.stack || String(e));
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e.stack || String(e));
+    process.exit(1);
+  });
+}
+
+module.exports = { parseArgs, makePolicy, loadDotEnv };

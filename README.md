@@ -24,7 +24,7 @@ flowchart LR
       KEYS["Keys -> action units<br/>IK, gripper, safety"] --> SIM
     end
     SCR -- "screenshot" --> AG["Screen agent (Node)<br/>Qwen / GPT / Gemini / local VLM"]
-    AG -- "keys, at most 8 per turn" --> KEYS
+    AG -- "keys + goto(x,y), up to 32 per turn" --> KEYS
     SCR -- "mirror" --> VIEW["/view in any browser<br/>watch, take over, E-STOP"]
 ```
 
@@ -32,7 +32,14 @@ flowchart LR
 
 A general multimodal model (`gpt-6.1-terra`) receives only the rendered cell screenshot and replies with key batches—no robot fine-tuning, no privileged coordinates.
 
-### 1. Isaac Lab X-Trainer (PhysX physics, 2/2 cubes sorted — 15 turns, 84 keys, 0 errors)
+### 0. v0.3 on Isaac Lab X-Trainer: 2 cubes in 2 replies, 26 s (was 82 s)
+
+Left: the v0.2 run below (keys only, 82 s). Right: v0.3, `gpt-6.1-terra --fast` with the `goto` pointer, seed 0,
+real time, recorded the same way (the cell renders a frame after every key).
+
+- **Watch**: [side by side, old vs new (85 s, 3.7 MB)](demo/isaac_task1_v3_old_vs_new_side_by_side.mp4) · [v0.3 alone, 1x realtime (28 s, 1.8 MB)](demo/isaac_task1_v3_gpt61terra_seed0_realtime.mp4)
+
+### 1. Isaac Lab X-Trainer, v0.2 (PhysX physics, 2/2 cubes sorted — 15 turns, 84 keys, 0 errors; one run, resumed once, see the note below)
 
 ![RoboSky Isaac Lab GPT-6.1 Terra Demo](demo/isaac_task1_cubes_gpt61terra_preview.gif)
 
@@ -53,15 +60,100 @@ A general multimodal model (`gpt-6.1-terra`) receives only the rendered cell scr
 | Zero-GPU Task 1 sorting sim (3 clean + 3 dirty parts) | `openai:gpt-6.1-terra` | **6 / 6** | 50 / 300 | 2.32 s | 122.2 s wall time, 0 parse errors |
 | Latency probe (`scripts/bench_realtime.js`) | `gpt-realtime-2.1` vs `gpt-6.1-terra` | — | 5 single-frame trials | 1.4 s vs 2.2 s | Realtime cuts latency ~35% but misses visual alignment (0/4 vs 5/5 correct direction) |
 
+**Note on the Isaac Lab run.** The 2/2 row is one episode in two pieces: the agent ran 9 turns (48 keys, black
+cube into the red box), its process then ended without a summary, and a second agent process resumed from that
+exact cell state for 6 more turns (36 keys, white cube into the blue box) — traces `isaac_cubes_gpt61terra_v2` and
+`isaac_cubes_gpt61terra_v2_cont`. The one uninterrupted Isaac attempt before it (`isaac_cubes_gpt61terra`, older
+prompt) used up its 80-turn limit with 1/2 cubes sorted. Both runs used the keys-only action space; the v0.3
+pointer results on Isaac are in the next section.
+
+## Fast loop: point, pick and place in one reply (v0.3)
+
+A turn costs one model call (about 2.3 s with `gpt-6.1-terra`), so the fastest way to finish a task is fewer
+turns. With 2 cm keys a model needs 8+ turns per part (50 turns for 6 parts above): it travels in steps and checks
+the screen after each batch. v0.3 adds the cell's **mouse**:
+
+- **`goto(x,y)`** puts the active gripper's dot on point (x, y) of the top camera, which now carries **rulers and a
+  faint grid, 0–1000 on both axes** (the status chips also show each arm's dot in those units). A whole pick is one
+  reply, `2 goto(612,548) f*10 g r*9`, and so is pick + place: `... r*9 goto(868,452) o`. Clicking the top camera in
+  `/agent` (the `--screen chrome` agent clicks with real CDP mouse events) or in `/view?control=1` does the same.
+- **Long batches stay safe**: a batch stops right after a surprise (a refused action, or a grasp that caught
+  nothing), and E-STOP or a human key now cut in **between** the keys of a running batch instead of after it.
+  `f` at the table and `r` at the top are no-ops, so `f*10 g` works from any height. The batch cap is 32.
+- **One round trip per turn**: the step reply carries the new frame and the success flag.
+- **`--fast`**: the model replies keys-first and is streamed; the keys are pressed as soon as the `"keys"` string
+  is complete, while the model is still writing its narration.
+
+Measured on the zero-GPU sim with the scripted oracle (privileged state, no model; 10 seeds; `scripts/bench_sim.js`).
+These numbers are the action space's floor, not a model result:
+
+| Policy (oracle) | Success | Mean turns for 6 parts |
+| --- | :---: | :---: |
+| keys only, phase by phase | 10 / 10 | 57.1 |
+| `goto`, exact pointing | 10 / 10 | **6.0** |
+| `goto`, pointing noise σ = 10 units (≈ 1.3 cm) | 10 / 10 | 6.7 |
+| `goto`, σ = 20 (≈ 2.6 cm) | 10 / 10 | 10.2 |
+| `goto`, σ = 30 (≈ 3.8 cm) | 9 / 10 | 19.3 |
+| `goto`, σ = 40 (≈ 5.1 cm) | 5 / 10 | 32 |
+
+**Live, `gpt-6.1-terra`** (zero-GPU sim, screen only, `scripts/bench_sim.js`, 2026-12-15):
+
+| Setup | Seeds | Success | Turns | Wall time | Model call p50 | Turn start → first key p50 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| v0.2: keys only (old task text, `runs/sim_gpt61terra_seed3`) | 3 | 6 / 6 | 50 | 122.2 s | 2.32 s | — |
+| v0.3 code, keys only (`--no-pointer`, new task text) | 3 | 6 / 6 | 44 | 122.9 s | 2.66 s | 2.67 s |
+| v0.3: pointer + `--fast` | 0–4 | **5 / 5** (all 6/6) | **6** each | **18.5 s** mean (17.8–19.4) | 2.9–3.3 s | 2.4–2.6 s |
+| v0.3: pointer + `--fast`, 640 px screenshots | 0–2 | 3 / 3 | 6–8 | 20.4 s mean | 2.7–3.1 s | 2.2–2.3 s |
+| v0.3: pointer + `--fast`, `gpt-5.4-mini` | 0–4 | 0 / 5 | 25 (limit) | 37 s | 1.45 s | 1.2 s |
+
+Every successful pointer run sorted one part per reply: hover over a part, read it on the wrist camera, then
+`f*10 g r*9 goto(box) o goto(next part)`. Two things it took to get there, both in this release: the sim's task
+line now says that the grey hole every part has is not a stain (the first live pointer run, without it, called a
+clean part dirty from the small top-camera view and never recovered), and the prompt tells the model to judge a
+part from the wrist camera. A smaller model is twice as fast per call but did not finish any episode, and smaller
+screenshots save 0.2 s a turn but cost extra turns, so the defaults stay `gpt-6.1-terra` at 960 px. What is left
+per turn is the model call itself (about 2.5 s to the first key).
+
+**Live, `gpt-6.1-terra`, Isaac Lab X-Trainer Task 1 with 2 cubes** (PhysX on CPU, camera rendering on one GPU; the
+cell runs on the GPU machine, the agent on a laptop through an SSH tunnel; screen only; pointer + `--fast`):
+
+| Seed | Result | Turns | Wall time | Model / robot time | Note |
+| :---: | :---: | :---: | :---: | :---: | --- |
+| 0 | **2 / 2** | 2 | 18.8 s | 7.2 s / 11.6 s | |
+| 1 | **2 / 2** | 4 | 37.7 s | 12.8 s / 23.3 s | |
+| 2 | **2 / 2** | 2 | 19.8 s | 5.7 s / 13.2 s | |
+| 3 | **2 / 2** | 3 | 36.0 s | 8.6 s / 27.1 s | |
+| 4 | 0 / 2 | 15 (limit) | 114.6 s | 42.1 s / 76.3 s | grasps registered, then the cube slipped out while carrying; the agent repeated the same pick 6 times |
+| 0, recorded | **2 / 2** | 2 | 26.7 s | 6.9 s / 20.2 s | the video above |
+| 4, recorded | **2 / 2** | 2 | 32.0 s | 6.0 s / 25.7 s | rerun after adding the slip stop; no slip happened in this run, so that stop is not yet exercised |
+
+The pointer oracle (privileged state) sorts the 2 cubes in 2 turns, 22.6 s. On Isaac the robot's own motion
+(IK settling after every 2 cm step) is now the larger share of a turn. After seed 4, the Isaac cell also stops a
+batch when a held part is lost during a move ("the part slipped out of the gripper") and reopens the gripper.
+
+**Not working yet: the six original Nova (bowl-shaped) parts.** With `--parts_mode nova` even the pointer oracle,
+which knows every part's pose, sorted 0 / 6 in 16 turns (seed 5): rim grasps came back empty again and again,
+parts tipped over, a released part did not land in the box, and some descents near the boxes hit the IK reach limit.
+The scene itself is fragile too: in 5 of 7 seeds tried (0, 2, 3, 4, 6) the reset threw a part off the table or under
+it, and the cell estimates the table height from the lowest part, which a fallen part corrupts. Both are open.
+
+```bash
+echo "OPENAI_API_KEY=..." > .env                     # git-ignored; read by the scripts
+node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 0-4 --fast         # pointer + streaming
+node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 3 --no-pointer     # keys only, for comparison
+```
+
 ## Status
 
 | Part | State |
 | --- | --- |
-| Cell server, key protocol, screen, viewer, E-stop and human takeover | working, unit-tested |
+| Cell server, key protocol, screen, viewer, E-stop and human takeover | working, unit-tested; E-stop / takeover now preempt a running batch |
+| Pointer `goto(x,y)` with on-screen rulers, one-reply pick and place, stop on a missed grasp | sim: working; **`gpt-6.1-terra` 5/5 seeds in 6 turns, 18.5 s mean**; also driven through real Chrome clicks; Isaac (2 cubes): **6 / 7 episodes 2/2 in 2–4 turns, 18.8–37.7 s** with `gpt-6.1-terra` (camera unprojection + IK waypoints) |
+| `--fast` (keys-first streamed replies, keys pressed before the reply ends) | working with OpenAI; keys start about 0.5 s before the reply ends |
 | Zero-GPU Task 1 sorting sim (3 clean + 3 dirty parts, blue and red box, two arms) | working; **6/6** with `gpt-6.1-terra` and 5/5 seeds with oracle |
 | Screen agent: HTTP screen (default) and its own Chrome screen via DevTools (no npm deps) | working, tested end to end with oracle and live `gpt-6.1-terra` |
 | Model providers: OpenAI, DashScope (Qwen), OpenRouter, Gemini, OpenAI-compatible local server | tested live with OpenAI (`gpt-6.1-terra` & `gpt-realtime-2.1`) and unit-tested with mocks |
-| Isaac Lab X-Trainer cell (`backend/xtrainer_cell_server.py`) | working on 2-cube sort (**2/2** with `gpt-6.1-terra` & oracle, CPU physics + single-GPU render); irregular 6-part rim grasping & dual-arm handoff in progress |
+| Isaac Lab X-Trainer cell (`backend/xtrainer_cell_server.py`) | working on 2-cube sort (v0.3: 6/7 live episodes 2/2, CPU physics + single-GPU render); the 6 Nova bowl parts **do not work yet** (oracle 0/6: rim grasps miss, parts tip over; most resets throw a part off the table) |
 | Real-time audio/video streaming (`scripts/bench_realtime.js`) | benchmarked on `gpt-realtime-2.1`; full streaming session on roadmap |
 | Support-aware retry middleware (`src/stream-session.js`, `python/robosky/probe.py`) | unit-tested here; full X-Trainer & LIBERO evaluations in paper in preparation |
 
@@ -71,7 +163,7 @@ A general multimodal model (`gpt-6.1-terra`) receives only the rendered cell scr
 git clone https://github.com/phy17/RoboSky.git && cd RoboSky
 pip install numpy pillow scipy          # Node >= 20 needs no packages
 
-npm run test:py && npm test             # 20 Python + 14 Node tests, includes a full oracle run
+npm run test:py && npm test             # 29 Python + 20 Node tests, includes full oracle runs
 
 python3 scripts/run_cell.py --port 8780 # the cell: http://127.0.0.1:8780/view to watch
 ```
@@ -81,6 +173,10 @@ In a second terminal, let something operate it:
 ```bash
 # scripted oracle (reads privileged state, not pixels) - checks the whole key path
 node scripts/screen_agent.js --cell http://127.0.0.1:8780 --policy oracle
+node scripts/screen_agent.js --cell http://127.0.0.1:8780 --policy oracle --pointer-oracle   # goto action space
+
+# OpenAI, fast mode (key in the environment or in .env)
+node scripts/screen_agent.js --provider openai --model gpt-6.1-terra --fast
 
 # Qwen through Alibaba Cloud Model Studio, looking at the screen
 DASHSCOPE_API_KEY=... node scripts/screen_agent.js --provider dashscope --model qwen3-vl-plus
@@ -108,24 +204,33 @@ On the right: the active arm's wrist camera and status chips (active arm, steps,
 | --- | --- | --- | --- |
 | `1` / `2` | make the left / right arm active | `r` / `f` | up / down 2 cm |
 | `w` `s` `a` `d` | 2 cm toward top / bottom / left / right of the top image | `q` / `e` | rotate 15 degrees |
-| `g` | grasp (an empty grasp reopens) | `o` | open |
-| `h` | both arms home | | |
+| `g` | grasp (an empty grasp reopens and stops the batch) | `o` | open |
+| `h` | both arms home | `goto(x,y)` | mouse: put the active arm's dot on ruler point (x, y), keeping its height |
 
-**HTTP.** `GET /api/screen.jpg`, `POST /api/step {"keys": "w*3 a g"}`, `GET /api/state`, `POST /api/estop`,
-`/agent` (the agent's own page), `/view` (watchers; `?control=1` to take over). The server binds to
-127.0.0.1 and has no authentication: reach a remote cell through an SSH tunnel.
+`f` at the table and `r` at the top do nothing (they no longer refuse), so `f*10` always ends at the table. A goto
+longer than 6 cm is refused while the fingertips are below 8 cm (it would sweep the table). Up to 32 actions per batch.
 
-**Safety.** A batch is validated before any key runs; E-STOP refuses every key until Resume; a key
-from a human viewer gives the human control for 3 s and the agent's keys are refused meanwhile;
+**HTTP.** `GET /api/screen.jpg`, `POST /api/step {"keys": "2 goto(612,548) f*10 g", "frame": {"w": 960}}` (with
+`frame`, the reply carries the new screen as base64 plus `success` and `progress`), `GET /api/state`, `GET /api/keys`
+(says whether the cell has the pointer), `POST /api/estop`, `/agent` (the agent's own page), `/view` (watchers;
+`?control=1` to take over with keys and clicks). The server binds to 127.0.0.1 and has no authentication: reach a
+remote cell through an SSH tunnel.
+
+**Safety.** A batch is validated before any key runs; it stops at the first refused action or missed grasp;
+E-STOP refuses every key until Resume and stops a running batch before its next key; a key from a human viewer
+gives the human control for 3 s, stops a running agent batch, and the agent's keys are refused meanwhile;
 every agent turn carries an epoch token, so a model reply that arrives after an operator stop is dropped.
 
 ## The agent loop
 
 Per turn: capture the screen, make **one** model call with the screenshot and a short text history,
 validate the keys, press them, read the result. From Opensky: thinking switched off where the
-provider allows it, small JSON replies, at most 8 keys per batch, a fresh screenshot after every
-batch, cancellation by epoch. Added for robots: the "screen did not change" and oscillation warnings
-fed back to the model, a stop after repeated refusals, and a "done" claim is checked against the cell.
+provider allows it, small JSON replies, a fresh screenshot after every batch, cancellation by epoch.
+Added for robots: the "screen did not change" and oscillation warnings fed back to the model, a stop
+after repeated refusals, and a "done" claim is checked against the cell. Added for speed (v0.3): the
+pointer and 32-action batches, the frame and success flag in the step reply (no extra capture or state
+call), and with `--fast` streamed keys-first replies whose keys are pressed as soon as they are complete
+(the trace records `act_ms`, turn start to first key, and `keys_ms`, when the keys were complete).
 
 Where to run it: next to the cell. Measured from our lab Mac to the GPU server, a 150 KB screenshot
 costs about 0.36 s and a key batch about 0.12 s per turn, against about 1 to 3 s for the model call.
@@ -153,7 +258,7 @@ python/robosky/           probe.py, rgb_perception.py, sweep_planner.py (support
 src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
                           stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
 backend/                  xtrainer_cell_server.py (Isaac Lab), mock_robot_server.py (2x2 retry mock)
-scripts/                  run_cell.py, screen_agent.js, run_xtrainer_cell.sh, make_video.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+scripts/                  run_cell.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
 demo/                     recorded Isaac Lab & zero-GPU sorting videos + animated README previews
 prompts/                  opensky_cell_operator.md (drive the cell with the Opensky desktop app)
 python/tests/, test/      Python and Node tests

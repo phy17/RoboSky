@@ -83,9 +83,44 @@ def _chip(d: ImageDraw.ImageDraw, x: int, y: int, label: str, value: str, color=
     d.text((x + width - 9, y + 6), value, font=font(15, bold=True), fill=color, anchor="ra")
 
 
+def _rulers(im: Image.Image) -> None:
+    """Grid + rulers on the TOP camera: goto coordinates, 0..1000 on both axes.
+
+    x runs left -> right (labels on the bottom edge), y top -> bottom (labels on the right
+    edge), with faint grid lines every 100 so a model can read a position off the picture.
+    """
+    x0, y0, x1, y1 = TOP_BOX
+    w, h = x1 - x0, y1 - y0
+    region = im.crop(TOP_BOX).convert("RGBA")
+    over = Image.new("RGBA", region.size, (0, 0, 0, 0))
+    g = ImageDraw.Draw(over)
+    for k in range(1, 10):
+        X, Y = round(k * w / 10), round(k * h / 10)
+        g.line([X, 0, X, h], fill=(255, 255, 255, 44 if k != 5 else 70), width=1)
+        g.line([0, Y, w, Y], fill=(255, 255, 255, 44 if k != 5 else 70), width=1)
+    for k in range(1, 20):  # ticks every 50 on the labelled edges
+        L = 9 if k % 2 == 0 else 5
+        X, Y = round(k * w / 20), round(k * h / 20)
+        g.line([X, h - L, X, h], fill=(255, 255, 255, 230), width=2)
+        g.line([w - L, Y, w, Y], fill=(255, 255, 255, 230), width=2)
+    im.paste(Image.alpha_composite(region, over).convert("RGB"), (x0, y0))
+    d = ImageDraw.Draw(im)
+    f = font(13, bold=True)
+    for k in range(1, 10):
+        X, Y = x0 + round(k * w / 10), y0 + round(k * h / 10)
+        d.text((X, y1 - 11), str(100 * k), font=f, fill=(255, 255, 255), anchor="ms", stroke_width=2, stroke_fill=(0, 0, 0))
+        d.text((x1 - 12, Y), str(100 * k), font=f, fill=(255, 255, 255), anchor="rm", stroke_width=2, stroke_fill=(0, 0, 0))
+    d.text((x0 + 6, y1 - 11), "x", font=f, fill=(255, 230, 120), anchor="ls", stroke_width=2, stroke_fill=(0, 0, 0))
+    d.text((x1 - 12, y0 + 26), "y", font=f, fill=(255, 230, 120), anchor="rm", stroke_width=2, stroke_fill=(0, 0, 0))
+
+
 def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_result: dict,
-                   keys_legend: str, banner: str = "") -> Image.Image:
-    """Build the 1280 x 720 cell screen from a backend observation."""
+                   keys_legend: str, banner: str = "", rulers: bool = False) -> Image.Image:
+    """Build the 1280 x 720 cell screen from a backend observation.
+
+    ``rulers=True`` (cells with the goto pointer) adds the 0..1000 rulers and grid to the TOP
+    camera and shows each arm's dot position in those units in the status chips.
+    """
     im = Image.new("RGB", (SCREEN_W, SCREEN_H), (22, 24, 29))
     d = ImageDraw.Draw(im)
 
@@ -101,7 +136,14 @@ def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_res
     top = obs["top"]
     th, tw = np.asarray(top).shape[:2]
     im.paste(_fit(top, x1 - x0, y1 - y0), (x0, y0))
+    if rulers:
+        _rulers(im)
     sx, sy = (x1 - x0) / tw, (y1 - y0) / th
+    dots = {}  # arm -> its dot in goto units
+    for m in obs.get("markers", []):
+        p = m.get("ground_uv") if m.get("ground_uv") and m["ground_uv"][0] is not None else m["uv"]
+        if p and p[0] is not None:
+            dots[m["arm"]] = (round(p[0] / tw * 1000), round(p[1] / th * 1000))
     for m in obs.get("markers", []):
         u, v = m["uv"]
         if u is None or v is None:
@@ -128,8 +170,10 @@ def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_res
         d.line([cx, cy - 7, cx, cy + 7], fill=col, width=2)
         tag = ("L" if m["arm"] == "left" else "R") + f" {m.get('z_cm', 0):.0f}cm"
         d.text((cx + r + 4, cy - r - 2), tag, font=font(15, bold=True), fill=col, stroke_width=2, stroke_fill=(10, 10, 12))
-    d.text((x0 + 8, y0 + 6), "TOP CAMERA   w = image up   s = down   a = left   d = right", font=font(14, bold=True),
-           fill=(250, 250, 250), stroke_width=2, stroke_fill=(0, 0, 0))
+    title = "TOP CAMERA   w = image up   s = down   a = left   d = right"
+    if rulers:
+        title += "   goto(x,y): rulers 0-1000"
+    d.text((x0 + 8, y0 + 6), title, font=font(14, bold=True), fill=(250, 250, 250), stroke_width=2, stroke_fill=(0, 0, 0))
 
     # wrist camera of the active arm
     wx0, wy0, wx1, wy1 = WRIST_BOX
@@ -152,7 +196,10 @@ def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_res
         yy = cy + 38 + i * 38
         held = " + PART" if a.get("holding") else ""
         _chip(d, 806, yy, f"{name.upper()} grip", f"{a.get('gripper', '?')}{held}", ARM_COLORS[name])
-        _chip(d, 1042, yy, f"{name.upper()} height", f"{a.get('z_cm', 0):.0f} cm", ARM_COLORS[name])
+        if rulers and name in dots:
+            _chip(d, 1042, yy, f"{name.upper()} at", f"{a.get('z_cm', 0):.0f}cm  {dots[name][0]},{dots[name][1]}", ARM_COLORS[name])
+        else:
+            _chip(d, 1042, yy, f"{name.upper()} height", f"{a.get('z_cm', 0):.0f} cm", ARM_COLORS[name])
     yy = cy + 38 * 3
     _chip(d, 806, yy, "In BLUE box", f"{prog.get('in_blue_box', 0)}", (120, 170, 255))
     _chip(d, 1042, yy, "In RED box", f"{prog.get('in_red_box', 0)}", (255, 130, 120))
@@ -168,8 +215,10 @@ def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_res
     d.text((12, by + 8), "LAST KEYS:", font=font(14, bold=True), fill=(150, 156, 168))
     d.text((104, by + 7), res[:150], font=font(15, bold=True, cjk=_has_cjk(res)), fill=(140, 230, 160) if ok else (255, 120, 110))
     d.text((12, by + 34), keys_legend, font=font(14), fill=(205, 209, 216))
-    d.text((12, by + 58), "One key = one step. Read LAST KEYS and Steps after every action. Use the wrist camera to centre the gripper over a part before lowering.",
-           font=font(13), fill=(140, 146, 158))
+    hint = ("goto(x,y) puts the active arm's dot on that ruler point. A batch stops at a refused key or a missed grasp. Use the wrist camera to check alignment."
+            if rulers else
+            "One key = one step. Read LAST KEYS and Steps after every action. Use the wrist camera to centre the gripper over a part before lowering.")
+    d.text((12, by + 58), hint, font=font(13), fill=(140, 146, 158))
     return im
 
 

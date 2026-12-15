@@ -33,7 +33,12 @@ import leisaac  # noqa: F401  (registers the tasks)
 import leisaac.tasks  # noqa: F401
 from leisaac.tasks.task1.mdp.observations import object_in_container
 
-from .keys import STEP_M, YAW_STEP_DEG
+from .keys import POINTER_RANGE, STEP_M, YAW_STEP_DEG
+
+LOW_TRAVEL_M = 0.08      # fingertips below this height above the table: goto only for short corrections
+LOW_TRAVEL_MAX_M = 0.06  # (a long move that low would sweep parts off the table)
+GOTO_WAYPOINT_M = 0.03   # a goto is driven as IK waypoints this far apart (a key is 2 cm)
+DOT_HEIGHT_M = 0.012     # the screen dot (and the goto plane) sits this far above the table
 
 TASK_TEXT = "Put the good (clean) parts into the BLUE box and the dirty parts into the RED box."
 BOX_OF = {"blue": "KLT_good", "red": "KLT_bad"}
@@ -393,6 +398,88 @@ class XTrainerIsaacBackend:
         out[(z[:, 0] <= 0).cpu().numpy()] = np.nan
         return out
 
+    def _unproject(self, u: float, v: float, z_env: float) -> torch.Tensor | None:
+        """TOP camera pixel (u, v) -> the env-frame point at height ``z_env`` seen there (inverse of _project)."""
+        cam = self.env.scene["top"].data
+        K = cam.intrinsic_matrices[0]
+        R = matrix_from_quat(cam.quat_w_ros[0])          # camera -> world, ROS axes
+        d_c = torch.tensor([(u - float(K[0, 2])) / float(K[0, 0]), (v - float(K[1, 2])) / float(K[1, 1]), 1.0], device=self.dev)
+        d_w = R @ d_c
+        t = cam.pos_w[0] - self.origin                    # camera centre, env frame
+        if abs(float(d_w[2])) < 1e-6:
+            return None
+        s = (z_env - float(t[2])) / float(d_w[2])
+        return None if s <= 0 else t + s * d_w
+
+    def _top_hw(self) -> tuple[int, int]:
+        if self._last_obs is None:
+            self._render()
+        return _u8(self._last_obs["policy"]["top"]).shape[:2]
+
+    def panel_xy(self, p_env) -> list[int] | None:
+        """Env-frame table point -> goto coordinates (0..1000 across the TOP image), at dot height."""
+        q = torch.as_tensor([float(p_env[0]), float(p_env[1]), self.table_z + DOT_HEIGHT_M], device=self.dev, dtype=torch.float32)
+        uv = self._project(q[None])[0]
+        if np.isnan(uv).any():
+            return None
+        th, tw = self._top_hw()
+        return [round(float(uv[0]) / tw * POINTER_RANGE), round(float(uv[1]) / th * POINTER_RANGE)]
+
+    def _check_slip(self, arm: str) -> dict | None:
+        """After a move with the gripper closed: a part that was held and is now gone slipped out.
+
+        That is a surprise for the rest of the batch (it would carry nothing to the box and
+        "release" it), so the batch stops, and the gripper reopens for the next attempt.
+        """
+        if not self.closed[arm]:
+            return None
+        was = self.holding[arm]
+        part, d = self._nearest_part(arm)
+        self.holding[arm] = part is not None and d < self.HOLD_DIST + 0.01
+        if was and not self.holding[arm]:
+            self._set_grip(arm, False)
+            self.closed[arm] = False
+            return {"ok": True, "halt": True, "msg": "the part slipped out of the gripper while moving; gripper reopened"}
+        return None
+
+    def goto(self, arm: str, px: float, py: float) -> dict:
+        """Pointer move: put the arm's screen dot on goto point (px, py), keeping the fingertip height.
+
+        The clicked pixel is unprojected onto the plane of the dot (DOT_HEIGHT_M above the
+        table), and the fingertips are driven there through IK waypoints GOTO_WAYPOINT_M apart
+        with the same settled damped-least-squares controller the move keys use; the first
+        waypoint that cannot be reached stops the move where the arm is.
+        """
+        th, tw = self._top_hw()
+        p = self._unproject(px / POINTER_RANGE * tw, py / POINTER_RANGE * th, self.table_z + DOT_HEIGHT_M)
+        if p is None:
+            return {"ok": False, "msg": "that point is not on the table"}
+        start = self.target[arm].clone()
+        goal = start.clone()
+        goal[0], goal[1] = p[0], p[1]
+        dist = float(torch.linalg.norm(goal[:2] - start[:2]))
+        if dist > 0.70:
+            return {"ok": False, "msg": f"blocked: that point is {dist * 100:.0f} cm away, beyond the arm's reach"}
+        height = float(start[2]) - self.table_z
+        if dist > LOW_TRAVEL_MAX_M and height < LOW_TRAVEL_M:
+            return {"ok": False, "msg": f"blocked: gripper is low ({height * 100:.0f} cm); raise it (r) before a "
+                                        f"{dist * 100:.0f} cm goto, or it would sweep the table"}
+        n = max(1, math.ceil(dist / GOTO_WAYPOINT_M))
+        for k in range(1, n + 1):
+            wp = start + (goal - start) * (k / n)
+            err = self._ik_to(arm, wp)
+            if err > 0.012:
+                self.target[arm] = self._tip(arm).clone()
+                self._dirty = True
+                moved = float(torch.linalg.norm(self.target[arm][:2] - start[:2]))
+                return {"ok": False, "msg": f"blocked: could not reach the point (stopped after {moved * 100:.0f} of {dist * 100:.0f} cm)"}
+        self.target[arm] = goal
+        self._dirty = True
+        slip = self._check_slip(arm)
+        if slip:
+            return slip
+        return {"ok": True, "msg": f"{arm} gripper moved {dist * 100:.0f} cm, height {height * 100:.0f} cm"}
+
     def _calibrate_keys(self) -> None:
         """Pick, for each of w/s/a/d, the world axis that moves the gripper that way in the TOP image."""
         p = self._tip("left")
@@ -569,14 +656,15 @@ class XTrainerIsaacBackend:
                 ax = self._closing_axis(arm)[:2]
                 dxy = (self._center(part) - self._tip(arm))[:2]
                 edge_only = float(torch.linalg.norm(dxy - (dxy @ ax) * ax)) > 0.015
+            # "halt": the rest of the batch (lift, carry, release) assumed this grasp worked
             if edge_only and not fully:
                 self._set_grip(arm, False)
                 self._dirty = True
-                return {"ok": True, "msg": "grasp caught only an edge (part not between the fingers); gripper reopened"}
+                return {"ok": True, "halt": True, "msg": "grasp caught only an edge (part not between the fingers); gripper reopened"}
             if fully or part is None or d > self.HOLD_DIST:
                 self._set_grip(arm, False)
                 self._dirty = True
-                return {"ok": True, "msg": "grasp caught nothing; gripper reopened"}
+                return {"ok": True, "halt": True, "msg": "grasp caught nothing; gripper reopened"}
             self.closed[arm], self.holding[arm] = True, True
             self._dirty = True
             return {"ok": True, "msg": "grasped a part"}
@@ -599,22 +687,24 @@ class XTrainerIsaacBackend:
         else:
             return {"ok": False, "msg": f"unsupported token {token}"}
         tgt = self.target[arm] + delta
+        # at the table / at the top a further f / r is a harmless no-op, not a refusal, so
+        # "f*10 g" works from any height instead of stopping the batch before the grasp
         if float(tgt[2]) < self.floor_z - 1e-6:
             if float(self._tip(arm)[2]) <= self.floor_z + 0.012:
-                return {"ok": False, "msg": "blocked: gripper is already at the table"}
+                return {"ok": True, "msg": f"{arm} gripper at the table"}
             tgt[2] = self.floor_z
         if float(tgt[2]) > self.table_z + 0.40:
-            return {"ok": False, "msg": "blocked: gripper is at its highest point"}
+            return {"ok": True, "msg": f"{arm} gripper at its highest point"}
         err = self._ik_to(arm, tgt)
         if err > 0.012:
             self.target[arm] = self._tip(arm).clone()
             self._dirty = True
             return {"ok": False, "msg": f"blocked: could not reach (off by {err * 100:.1f} cm)"}
         self.target[arm] = tgt
-        if self.closed[arm]:
-            part, d = self._nearest_part(arm)
-            self.holding[arm] = part is not None and d < self.HOLD_DIST + 0.01
         self._dirty = True
+        slip = self._check_slip(arm)
+        if slip:
+            return slip
         return {"ok": True, "msg": f"{arm} gripper at height {(float(self._tip(arm)[2]) - self.table_z) * 100:.0f} cm"}
 
     # -- observation -------------------------------------------------------------------
@@ -646,7 +736,7 @@ class XTrainerIsaacBackend:
         pol = self._last_obs["policy"]
         tips = torch.stack([self._tip("left"), self._tip("right")])
         ground = tips.clone()
-        ground[:, 2] = self.table_z + 0.012  # the table point straight below the fingertips
+        ground[:, 2] = self.table_z + DOT_HEIGHT_M  # the table point straight below the fingertips
         uv = self._project(torch.cat([tips, ground]))
         arms = self.arm_status()
 
@@ -678,12 +768,14 @@ class XTrainerIsaacBackend:
             grasp = {}
             for a in ("left", "right"):
                 xy, z = self._rim_grasp(a, n)
-                grasp[a] = {"xy": xy, "z": z}
+                grasp[a] = {"xy": xy, "z": z, "panel": self.panel_xy(xy)}
             parts.append({
                 "id": k, "name": n, "kind": self.kind[n], "xy": [round(float(c[0]), 4), round(float(c[1]), 4)],
                 "z": round(float(c[2]), 4), "grasp_z": round(self.grasp_z, 4), "grasp": grasp,
-                "held_by": held.get(n), "in_box": self._in_box(n),
+                "panel": self.panel_xy(c), "held_by": held.get(n), "in_box": self._in_box(n),
             })
+        for b in boxes.values():
+            b["panel"] = self.panel_xy(b["center"])
         box_arm = {}
         for c, b in boxes.items():
             dl = math.dist(bases["left"], b["center"])
@@ -691,6 +783,7 @@ class XTrainerIsaacBackend:
             box_arm[c] = "left" if dl <= dr else "right"
         return {
             "step_m": STEP_M, "grasp_z": self.grasp_z, "carry_z": self.carry_z, "table_z": self.table_z,
+            "floor_z": self.floor_z, "low_travel_z": self.table_z + LOW_TRAVEL_M,
             "key_world_dirs": self.key_dirs, "bases": bases, "boxes": boxes, "box_arm": box_arm,
             "target_box": {"clean": "blue", "dirty": "red"}, "parts": parts,
             "home_tip": {a: [round(float(v), 4) for v in self.home_tip[a]] for a in ("left", "right")},

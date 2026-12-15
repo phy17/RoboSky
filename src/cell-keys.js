@@ -1,11 +1,16 @@
 /**
  * Key protocol of the RoboSky cell, mirrored from python/robosky/cell/keys.py
- * (a test keeps the two tables identical). One key press = one action unit.
+ * (a test keeps the two tables and parsers identical). One key press = one action unit,
+ * plus one pointer action, goto(x,y): put the active gripper's dot on point (x, y) of the
+ * TOP camera (0..1000 on both rulers). A goto counts as one key in a batch.
  */
 
 const STEP_CM = 2;
-const MAX_KEYS_PER_BATCH = 12;
+// a whole pick ("2 goto(x,y) f*10 g r*9") or pick + place fits in one batch; the cell
+// stops a batch early on a refused key, a missed grasp, E-STOP or a human takeover
+const MAX_KEYS_PER_BATCH = 32;
 const MAX_REPEAT = 10;
+const POINTER_RANGE = 1000;
 
 const KEY_TABLE = {
   "1": ["SELECT_LEFT", "make the LEFT arm the active arm"],
@@ -23,8 +28,15 @@ const KEY_TABLE = {
   h: ["HOME", "move BOTH arms back to their home pose"],
 };
 
+const POINTER_HELP =
+  "goto(x,y)  move the active gripper, at its current height, so that its DOT lands on point (x,y) " +
+  "of the TOP camera; x and y run 0..1000 and are read from the rulers on that image";
+
 const TOKEN_TO_KEY = Object.fromEntries(Object.entries(KEY_TABLE).map(([k, [tok]]) => [tok, k]));
 const ITEM = /^([A-Za-z0-9_]+)(?:\*(\d+))?$/;
+const TOKENS = /\b(?:goto|click)\s*\([^)]*\)|[^\s,]+/gi;
+const POINTER = /^(?:goto|click)\s*\(\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*\)$/i;
+const CANON_GOTO = /^goto\((\d+),(\d+)\)$/;
 
 function keyFor(item) {
   const raw = String(item).trim();
@@ -35,24 +47,45 @@ function keyFor(item) {
   throw new Error(`unknown key "${raw}"; allowed keys: ${Object.keys(KEY_TABLE).join(" ")}`);
 }
 
+/** [x, y] of a canonical "goto(x,y)" item, or null for an ordinary key. */
+function gotoTarget(key) {
+  const m = CANON_GOTO.exec(key);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+function pointerItem(item) {
+  const m = POINTER.exec(item.trim());
+  if (!m) throw new Error(`cannot parse "${item}"; write a pointer move as "goto(x,y)" with x, y in 0..${POINTER_RANGE}`);
+  const x = Number(m[1]);
+  const y = Number(m[2]);
+  if (!(x >= 0 && x <= POINTER_RANGE && y >= 0 && y <= POINTER_RANGE)) {
+    throw new Error(`"${item.trim()}" is off the TOP camera; x and y must be in 0..${POINTER_RANGE}`);
+  }
+  return `goto(${Math.round(x)},${Math.round(y)})`;
+}
+
 /**
- * Parse "1 w*3 a f f g" (or an array) into validated keys. The whole batch is refused if
- * any item is invalid or it expands past the batch limit, so a malformed reply never
- * moves the robot part-way.
+ * Parse "1 w*3 a f f g goto(412,233)" (or an array) into validated keys. The whole batch is
+ * refused if any item is invalid or it expands past the batch limit, so a malformed reply
+ * never moves the robot part-way.
  */
 function parseKeySequence(input, { maxKeys = MAX_KEYS_PER_BATCH, maxRepeat = MAX_REPEAT } = {}) {
   if (input == null) return [];
   let items;
-  if (typeof input === "string") items = input.trim().split(/[\s,]+/).filter(Boolean);
+  if (typeof input === "string") items = input.match(TOKENS) || [];
   else if (Array.isArray(input)) {
     items = [];
     for (const it of input) {
       if (typeof it !== "string") throw new Error(`key items must be strings, got ${typeof it}`);
-      items.push(...it.trim().split(/[\s,]+/).filter(Boolean));
+      items.push(...(it.match(TOKENS) || []));
     }
   } else throw new Error("keys must be a string like 'w*3 a g' or a list of keys");
   const keys = [];
   for (const item of items) {
+    if (item.includes("(") || item.includes(")")) {
+      keys.push(pointerItem(item));
+      continue;
+    }
     const m = ITEM.exec(item);
     if (!m) throw new Error(`cannot parse "${item}"; use forms like "w", "w*3" or "MV_FWD"`);
     const n = Number(m[2] || 1);
@@ -62,6 +95,23 @@ function parseKeySequence(input, { maxKeys = MAX_KEYS_PER_BATCH, maxRepeat = MAX
   }
   if (keys.length > maxKeys) throw new Error(`batch has ${keys.length} keys; at most ${maxKeys} per turn`);
   return keys;
+}
+
+/** ["w","w","w","goto(1,2)","g"] -> "w*3 goto(1,2) g" (for history lines and logs). */
+function compressKeys(keys) {
+  const out = [];
+  let i = 0;
+  while (i < keys.length) {
+    let j = i + 1;
+    if (!keys[i].toLowerCase().startsWith("goto(")) {
+      // pointer moves are never folded into "goto(..)*n"
+      while (j < keys.length && keys[j] === keys[i]) j++;
+    }
+    const n = j - i;
+    out.push(n === 1 ? keys[i] : `${keys[i]}*${n}`);
+    i = j;
+  }
+  return out.join(" ");
 }
 
 /** Key table as prompt text. */
@@ -90,4 +140,17 @@ function netMove(keys) {
   return { x, y, z, moves };
 }
 
-module.exports = { KEY_TABLE, TOKEN_TO_KEY, STEP_CM, MAX_KEYS_PER_BATCH, MAX_REPEAT, parseKeySequence, keyTableText, netMove };
+module.exports = {
+  KEY_TABLE,
+  TOKEN_TO_KEY,
+  STEP_CM,
+  MAX_KEYS_PER_BATCH,
+  MAX_REPEAT,
+  POINTER_RANGE,
+  POINTER_HELP,
+  parseKeySequence,
+  gotoTarget,
+  compressKeys,
+  keyTableText,
+  netMove,
+};

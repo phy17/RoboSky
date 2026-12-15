@@ -1,7 +1,7 @@
 {
   "name": "robosky",
-  "version": "0.2.0",
-  "description": "Screen-and-keyboard harness that lets vision-language agents operate robot arms (Opensky-style), plus zero-failure VLA support probes.",
+  "version": "0.3.0",
+  "description": "Screen-keyboard-and-pointer harness that lets vision-language agents operate robot arms (Opensky-style), plus zero-failure VLA support probes.",
   "main": "src/stream-session.js",
   "scripts": {
     "test": "node --test test/robosky.test.js test/screen-agent.test.js",
@@ -9,7 +9,8 @@
     "cell:sim": "python3 scripts/run_cell.py --port 8780",
     "agent:oracle": "node scripts/screen_agent.js --cell http://127.0.0.1:8780 --policy oracle",
     "demo:mock": "node scripts/demo_cli.js --backend mock",
-    "mock:server": "python3 backend/mock_robot_server.py --port 8765"
+    "mock:server": "python3 backend/mock_robot_server.py --port 8765",
+    "bench:sim": "node scripts/bench_sim.js --policy oracle --pointer-oracle --seeds 0-4"
   },
   "keywords": [
     "robotics",

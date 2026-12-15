@@ -5,6 +5,11 @@
  * It is a test instrument, not an agent: it checks that keys -> action units -> robot
  * (sim or Isaac Lab IK) can finish Task 1 at all, measures the cell's own latency, and
  * gives an upper bound to compare screen-watching models against. It never looks at pixels.
+ *
+ * pointer: true plays the goto(x,y) action space instead (travel by pointing, a whole pick and
+ * place per batch) - the lower bound on turns for that action space. pointNoise (in goto
+ * units, 1000 = image width) adds Gaussian error to every point, to see how the action space
+ * holds up when the pointing is as imprecise as a real model's.
  */
 
 const { MAX_KEYS_PER_BATCH, MAX_REPEAT } = require("./cell-keys");
@@ -15,12 +20,37 @@ function dist2(a, b) {
   return Math.hypot(a[0] - b[0], a[1] - b[1]);
 }
 
+/** Small seeded PRNG (mulberry32) so noisy runs are reproducible. */
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 class OraclePolicy {
-  constructor({ client, alignTol } = {}) {
+  constructor({ client, alignTol, pointer = false, pointNoise = 0, seed = 1 } = {}) {
     this.client = client; // anything with state()
     this.alignTol = alignTol; // metres; default 0.6 * step
-    this.name = "oracle:privileged-state";
+    this.pointer = pointer;
+    this.pointNoise = pointNoise;
+    this.rand = rng(seed);
+    this.name = pointer ? `oracle-pointer${pointNoise ? `-noise${pointNoise}` : ""}:privileged-state` : "oracle:privileged-state";
     this.attempts = new Map(); // part id -> grasp attempts
+  }
+
+  _gauss() {
+    const u = Math.max(this.rand(), 1e-12);
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * this.rand());
+  }
+
+  _goto(panel) {
+    const j = (v) => Math.min(1000, Math.max(0, Math.round(v + this.pointNoise * this._gauss())));
+    return `goto(${j(panel[0])},${j(panel[1])})`;
   }
 
   /** Same interface as ChatVLM.decide(): returns { json: {say, keys, done}, ms, raw }. */
@@ -31,10 +61,81 @@ class OraclePolicy {
     return { json: plan, raw: JSON.stringify(plan), ms: Date.now() - t0, usage: null };
   }
 
+  /**
+   * goto action space: carry = "raise if low, goto box, o"; pick = "goto part, f*10, g, lift"
+   * followed by the carry in the same batch when it fits. A missed grasp stops the batch in
+   * the cell; the next plan sees the part still on the table and tries again.
+   */
+  planPointer(st) {
+    const P = st.privileged;
+    const arms = st.arms;
+    const step = P.step_m;
+    const keys = [];
+    const rep = (k, n) => {
+      for (let i = 0; i < Math.min(n, MAX_REPEAT); i++) keys.push(k);
+    };
+    const select = (arm) => {
+      if (st.active_arm !== arm) keys.push(arm === "left" ? "1" : "2");
+    };
+    const boxArm = (box) => {
+      if (P.box_arm && P.box_arm[box]) return P.box_arm[box];
+      const c = P.boxes[box].center;
+      return dist2(P.bases.left, c) <= dist2(P.bases.right, c) ? "left" : "right";
+    };
+    const floorZ = P.floor_z ?? P.grasp_z;
+    const liftN = Math.ceil((P.carry_z - floorZ) / step - 1e-6);
+    const lowZ = P.low_travel_z ?? floorZ + 0.06;
+    const finish = (say) => ({ say, keys: keys.join(" "), done: false });
+
+    // 1) an arm that holds a part carries it to its box
+    for (const arm of ["left", "right"]) {
+      if (!arms[arm].holding) continue;
+      const part = P.parts.find((p) => p.held_by === arm);
+      const box = part ? P.target_box[part.kind] : arm === boxArm("blue") ? "blue" : "red";
+      select(arm);
+      const z = arms[arm].ee[2];
+      if (z < P.carry_z - 1e-6) rep("r", Math.ceil((P.carry_z - z) / step - 1e-6));
+      keys.push(this._goto(P.boxes[box].panel), "o");
+      return finish(`${arm}: carry the part to the ${box} box and release`);
+    }
+
+    // 2) pick the next unsorted part with the arm that serves its box, and place it if it fits
+    const todo = P.parts.filter((p) => !p.held_by && p.in_box !== P.target_box[p.kind] && (this.attempts.get(p.id) || 0) < 12);
+    if (todo.length === 0) return { say: "nothing left I can sort", keys: "", done: true };
+    let best = null;
+    for (const p of todo) {
+      const arm = boxArm(P.target_box[p.kind]);
+      const d = dist2(arms[arm].ee, p.xy);
+      if (!best || d < best.d) best = { p, arm, d };
+    }
+    const { p, arm } = best;
+    const box = P.target_box[p.kind];
+    const other = arm === "left" ? "right" : "left";
+    // the idle arm left low on the table (after a missed grasp) blocks the path: home both arms
+    const homed = !arms[other].holding && arms[other].ee[2] < lowZ - 1e-6;
+    if (homed) keys.push("h");
+    select(arm);
+    if (arms[arm].gripper === "CLOSED") keys.push("o");
+    // still low (e.g. after a missed grasp): lift to travel height so any goto is allowed
+    if (!homed && arms[arm].ee[2] < lowZ - 1e-6) rep("r", Math.ceil((lowZ - arms[arm].ee[2]) / step - 1e-6));
+    const g = p.grasp && p.grasp[arm];
+    keys.push(this._goto(g && g.panel ? g.panel : p.panel));
+    rep("f", 10);
+    keys.push("g");
+    rep("r", liftN);
+    this.attempts.set(p.id, (this.attempts.get(p.id) || 0) + 1);
+    if (keys.length + 2 <= MAX_KEYS_PER_BATCH) {
+      keys.push(this._goto(P.boxes[box].panel), "o");
+      return finish(`${arm}: pick part #${p.id} and drop it into the ${box} box`);
+    }
+    return finish(`${arm}: pick part #${p.id}`);
+  }
+
   plan(st) {
     const P = st.privileged;
     if (!P) throw new Error("the cell exposes no privileged state");
     if (st.success) return { say: "all parts sorted", keys: "", done: true };
+    if (this.pointer) return this.planPointer(st);
     const step = P.step_m;
     const tol = this.alignTol ?? 0.6 * step;
     const arms = st.arms;

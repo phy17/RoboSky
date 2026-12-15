@@ -18,6 +18,10 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const { gotoTarget, POINTER_RANGE } = require("./cell-keys");
+
+// the TOP camera inside the 1280 x 720 cell screen (python/robosky/cell/screen.py TOP_BOX)
+const TOP_BOX = { x0: 0, y0: 36, x1: 800, y1: 636 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha1 = (buf) => crypto.createHash("sha1").update(buf).digest("hex");
@@ -64,6 +68,16 @@ class CellClient {
   reset(seed) {
     return this._json("/api/reset", { method: "POST", body: { seed }, timeoutMs: 120000 });
   }
+
+  /** Does this cell take goto(x,y)? (older cells and the Isaac build before it do not) */
+  async detectPointer() {
+    try {
+      this.pointer = Boolean((await this._json("/api/keys")).pointer);
+    } catch {
+      this.pointer = false;
+    }
+    return this.pointer;
+  }
 }
 
 class HttpScreen extends CellClient {
@@ -76,6 +90,7 @@ class HttpScreen extends CellClient {
 
   async open() {
     await this._json("/api/version");
+    await this.detectPointer();
     return this;
   }
 
@@ -96,15 +111,22 @@ class HttpScreen extends CellClient {
     };
   }
 
-  async press(keys) {
+  /**
+   * Press a batch. With { withFrame: true } the cell puts the resulting screen in its reply
+   * (`frame`, same shape as capture()) - the agent's next turn needs no capture round trip.
+   */
+  async press(keys, { withFrame = false } = {}) {
     const t0 = Date.now();
-    const data = await this._json("/api/step", {
-      method: "POST",
-      body: { keys: keys.join(" "), source: this.source },
-      timeoutMs: this.timeoutMs,
-    });
+    const body = { keys: keys.join(" "), source: this.source };
+    if (withFrame) body.frame = { w: this.imageWidth, q: this.imageQuality };
+    const data = await this._json("/api/step", { method: "POST", body, timeoutMs: this.timeoutMs });
     if (data.error) return { ok: false, executed: [], result_line: `REFUSED: ${data.error}`, ms: Date.now() - t0 };
-    return { ...data, ms: Date.now() - t0 };
+    const out = { ...data, ms: Date.now() - t0 };
+    if (data.frame && data.frame.base64) {
+      const buf = Buffer.from(data.frame.base64, "base64");
+      out.frame = { mime: data.frame.mime || "image/jpeg", base64: data.frame.base64, bytes: buf.length, hash: sha1(buf), version: data.frame.version || 0, ms: 0 };
+    } else delete out.frame;
+    return out;
   }
 
   async close() {}
@@ -205,6 +227,7 @@ class CdpScreen extends CellClient {
       await sleep(100);
     }
     await this.waitIdle();
+    await this.detectPointer();
     return this;
   }
 
@@ -265,15 +288,26 @@ class CdpScreen extends CellClient {
     const executed = [];
     let last = null;
     for (const k of keys) {
-      const [code, vk] = KEY_CODES[k];
       await this.eval("window.__cellLastResult = null; document.body.focus(); true");
-      await this.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, text: k, windowsVirtualKeyCode: vk });
-      await this.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk });
+      const pt = gotoTarget(k);
+      if (pt) {
+        // goto(x,y) is a real mouse click on the TOP camera of the agent page
+        const x = TOP_BOX.x0 + (pt[0] / POINTER_RANGE) * (TOP_BOX.x1 - TOP_BOX.x0);
+        const y = TOP_BOX.y0 + (pt[1] / POINTER_RANGE) * (TOP_BOX.y1 - TOP_BOX.y0);
+        await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+        await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+        await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      } else {
+        const [code, vk] = KEY_CODES[k];
+        await this.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, text: k, windowsVirtualKeyCode: vk });
+        await this.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk });
+      }
       await sleep(5);
       await this.waitIdle();
       last = await this.eval("window.__cellLastResult");
       if (!last || last.ok === false) break; // stop the batch at the first refused key
       executed.push(...(last.executed || []));
+      if (last.stopped || last.halt) break; // a missed grasp: the rest of the batch assumed it worked
     }
     return {
       ok: Boolean(last && last.ok !== false),
