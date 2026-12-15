@@ -1,151 +1,184 @@
 # RoboSky
 
-**An open-source, real-time streaming multimodal LLM harness for robotic manipulation over frozen VLAs, zero-failure support probes, and analytic contact primitives.**
+**Let a vision-language model operate a robot the way [Opensky](https://github.com/saadkamal/opensky) operates a desktop: by watching a screen and pressing keys.**
 
 [English](README.md) · [简体中文](README_CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](backend/)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
----
-
-## Why RoboSky?
-
-Recent breakthroughs such as **OpenAI Skydive** (real-time audio-visual streaming computer use), **Opensky** (open-source streaming desktop agent), **Skydive + Sharpa General S0**, and **Harness VLA** (*steering frozen VLAs as retryable primitives*) point to a clear paradigm shift in embodied AI:
-
-> **Use fast general-purpose multimodal LLMs as the streaming high-level brain (1–4 Hz), and wrap frozen VLAs + analytic skills as reliable low-level robot primitives (20–100+ Hz).**
-
-However, **99% of labs and industrial cells do not own proprietary high-resolution tactile dexterous hands (e.g., Sharpa S0)**. When you connect a general streaming LLM (such as **Qwen4-35B-A3B**, **DeepSeek-V4.1-Flash**, **GPT-6.1 Terra**, or **Gemini Live**) on top of a standard gripper and a **frozen VLA** (such as $\pi_0$ or $\pi_{0.5}$), it hits an immediate wall:
-
-- **General LLMs are blind to the frozen VLA's training-distribution support boundary.** After a missed grasp pushes a part 150–450 mm away, the scene still looks completely normal to a vision-language model, so a pure vision LLM keeps calling `vla_act()` in a futile 0%-success retry loop.
-- **Standard action-uncertainty/entropy detectors break under mode collapse.** When a frozen VLA leaves its support, its output often collapses toward stillness—making action-chunk entropy and spread *decrease* rather than increase (inverting FIPER / single-step spread signals).
-- **Physical recovery is not always possible.** In real contact manipulation, ~40%+ of out-of-support failure states land in kinematic/fixture dead-zones where blind retries waste substantial cycle time.
-
-**RoboSky bridges this gap.** It adapts the low-latency streaming agent architecture of Skydive/Opensky to physical robotics and equips the streaming LLM brain with a **zero-failure-data Support-Aware Middleware (`Pre-Probe → RGB Contact Sweep → Re-Probe`)**.
-
----
-
-## Architecture
+OpenAI's Skydive and its open-source counterpart Opensky showed that a general multimodal model can
+drive a computer in real time if the loop is short: look at the screen, decide, press, look again.
+RoboSky applies that loop to robot arms. The robot is exposed as a **cell**: a rendered screen
+(cameras, gripper markers, status) and a keyboard in which **one key is one action unit**
+(`w/a/s/d` move 2 cm, `r/f` up/down, `g` grasp, `o` open, `1/2` choose the arm). Any vision-language
+model that can read a screenshot and reply with keys can then operate the robot, with no
+robot-specific training. The key vocabulary follows [Show-Harness](https://github.com/showlab/Show-Harness)
+(semantic action units for VLM agents); the agent loop follows Opensky.
 
 ```mermaid
 flowchart LR
-    U["Operator Voice / Text"] --> FP{"Local Fast-Path?<br/>(home / probe / estop)"}
-    FP -- "Yes (0 ms model)" --> SG["SafetyGuard<br/>(Epoch Preemption + Bounds + E-Stop)"]
-    FP -- "No" --> LLM["Streaming Multimodal Brain (1-4 Hz)<br/>Qwen4-35B-A3B / DeepSeek-Flash / Gemini Live / GPT-6.1"]
-    CAM["Top + Wrist Camera Stream<br/>(Frame Dedup, [0..1000] Coords)"] --> LLM
-    MEM["Episodic Retry Memory"] <--> LLM
-    LLM -- "Batched JSON Robot Tool (1-6 steps)" --> SG
-    SG --> BR["RobotBridge (HTTP / JSON-RPC)"]
-    BR --> P1["probe_support()<br/>Zero-Failure VLM kNN + Two-Sided m1"]
-    BR --> P2["vla_act()<br/>Frozen pi0 / pi0.5 (20-50 Hz)"]
-    BR --> P3["sweep() / nudge()<br/>Zero-GT RGB Homography + 3-DOF IK"]
-    BR --> P4["abort()<br/>Dead-Zone Escalation"]
-    P1 -- "2x2 Support Verdict" --> LLM
+    subgraph cell["Cell server (Python, on the GPU machine)"]
+      SIM["Backend: Isaac Lab X-Trainer Task 1<br/>or zero-GPU sorting sim"] --> SCR["Cell screen 1280x720<br/>top cam + wrist cam + status"]
+      KEYS["Keys -> action units<br/>IK, gripper, safety"] --> SIM
+    end
+    SCR -- "screenshot" --> AG["Screen agent (Node)<br/>Qwen / GPT / Gemini / local VLM"]
+    AG -- "keys, at most 8 per turn" --> KEYS
+    SCR -- "mirror" --> VIEW["/view in any browser<br/>watch, take over, E-STOP"]
 ```
 
-### The Unified 2×2 Support-Aware Retry Framework
+## Live demos (`GPT-6.1 Terra`, zero-shot screen-only control)
 
-Every post-failure decision reduces to two observable questions:
+A general multimodal model (`gpt-6.1-terra`) receives only the rendered cell screenshot and replies with key batches—no robot fine-tuning, no privileged coordinates.
 
-| Q1: Inside VLA Support? (`probe_support`) | Q2: Scene Changed? (Displacement Gate) | Failure Regime | RoboSky Action |
-| :--- | :--- | :--- | :--- |
-| **Yes (In-Support)** | **Changed** | Near-completion timeout / transient slip | `vla_act` (Direct retry) |
-| **Yes (In-Support)** | **Unchanged** | Local-sticky failure (few-mm shift) | `nudge` → `vla_act` |
-| **No (Out-of-Support)** | **Reachable** | Support escape (150–450 mm shift) | Directed RGB `sweep` → **Re-Probe** → `vla_act` or `abort` |
-| **No (Out-of-Support)** | **Unreachable / Jammed** | Base/fixture dead-zone or contact thrashing | `abort` immediately to human |
+### 1. Isaac Lab X-Trainer (PhysX physics, 2/2 cubes sorted — 15 turns, 84 keys, 0 errors)
 
-Zero-failure-data bimodal support probe (calibrated strictly on normal demonstrations with conformal finite-sample quantiles):
+![RoboSky Isaac Lab GPT-6.1 Terra Demo](demo/isaac_task1_cubes_gpt61terra_preview.gif)
 
-$$\text{OOD}(o) = \big(d_{\text{VLM}}(o) > q_{95}^{\text{ref}}\big) \;\lor\; \big(m_1(o) < q_{05}^{\text{ref}}\big) \;\lor\; \big(m_1(o) > q_{95}^{\text{ref}}\big)$$
+- **Watch full HD MP4**: [2x speed (42 s, 2.4 MB)](demo/isaac_task1_cubes_gpt61terra_x2.mp4) · [1x realtime (82 s, 3.3 MB)](demo/isaac_task1_cubes_gpt61terra_realtime.mp4) · [Scripted Oracle baseline (2x)](demo/isaac_task1_cubes_keys_x2.mp4)
 
-- **Zero extra sampling**: $d_{\text{VLM}}$ (cosine kNN on PaliGemma prefix hidden states) and $m_1$ (single-pass action-chunk path length) require **1 forward pass and 0 physical trial steps**.
-- **Two-sided motor commitment**: captures both **action freeze / mode collapse** ($m_1 < q_{05}$) and **contact thrashing / jamming** ($m_1 > q_{95}$).
+### 2. Zero-GPU Sorting Simulator (6/6 parts sorted — 50 turns, 300 keys, 122 s)
 
----
+![RoboSky Zero-GPU Sim GPT-6.1 Terra Demo](demo/task1_sim_gpt61terra_preview.gif)
 
-## Verified Empirical Highlights (Simulation Benchmarks)
+- **Watch full HD MP4**: [4x speed (0.9 MB)](demo/task1_sim_gpt61terra_x4.mp4)
 
-All underlying probe, zero-GT perception, contact recovery, and held-out generalization modules powering RoboSky have been rigorously benchmarked across **Isaac Lab (X-Trainer 3 industrial tasks)** and **MuJoCo (LIBERO 40 tasks, 2,200 episodes)** across two VLA families ($\pi_0$ and $\pi_{0.5}$):
+### Verified runs
 
-- **Zero-Failure Probe Matches 5-Fold Supervised Upper Bound**: Across 3 independent $\pi_{0.5}$ checkpoints (`10k / 20k / 30k`), zero-failure `VLM cos_knn` achieves `0.927 / 0.862 / 0.915` All-3-Fail AUC (`0.971–0.986` Out-of-Box AUC)—matching a 5-fold supervised classifier trained *with* failure labels (`0.923 / 0.857 / 0.914`) while needing as few as **10 normal demonstrations (30 frames)** (`0.905 / 0.986`).
-- **Significantly Outperforms Trajectory-Level Uncertainty Baselines**: Beats authentic multi-bandwidth **STAC-MMD** (`0.676`, DeLong `p = 5.95e-6`), **FIPER-style RND + action-chunk entropy** (`0.648`, DeLong `p = 1.05e-8`), and single-step normalized spread (`0.608`, `p = 1.13e-6`).
-- **End-to-End Zero-GT Top-View RGB Contact Loop**: Calibrating a static median background + homography from 44 normal frames yields **`6.5 mm` median localization error** on unseen failure states, **`0.963` Re-Probe still-OOB AUC**, **`37.5%` closed-loop rescue** (vs `25.7%` Blind 1R, McNemar `p = 2.49e-3`), and **`8.79 s` mean recovery time** (**`-62.6%`** vs Blind 2R `23.49 s`), achieving lowest expected total cost $\mathbb{E}[\text{Cost}(C)] = \mathbb{E}[T_{\text{rec}}] + (1 - \text{Succ}) \cdot C$ across realistic human intervention costs ($30\text{ s} < C < 300\text{ s}$).
-- **True Held-Out Multi-Task Generalization (SHA-256 Frozen Spec)**: Frozen prior to checkpoint evaluation, transferred zero-tuning to **X-Trainer Task 3** (test-tube rack insertion: `0.0%` blind retry vs `19.4%` reset; `94.0%` OOD detection at `3.0%` normal FPR, `0.989` AUC with deployment-pose reference) and **Task 2** (multi-object gathering + lid placement: `0.0%` blind retry vs `42.2%` reset; `0.0%` normal FPR, `0.982` AUC, `-49.4%` retry time).
-- **Cross-Platform / Cross-Architecture (LIBERO, 2,200 Episodes)**: On $\pi_0$ (vision-only VLM prefix where VLM distance degrades to `0.513`), two-sided motor commitment achieves `0.706` All-3-Fail AUC (DeLong `p = 8.4e-7` vs single-step spread), cutting wasted retry steps by **51.7%** while retaining **77.4%** of rescues.
+| Environment & task | Policy | Result | Turns / keys | Model latency (median) | Notes |
+| --- | --- | :---: | :---: | :---: | --- |
+| Isaac Lab X-Trainer (2 cubes, PhysX CPU + GPU render) | `openai:gpt-6.1-terra` | **2 / 2** | 15 / 84 | 2.73 s | 0 missed grasps, 0 refusals, 31.4k prompt tokens (19.5k cached) |
+| Isaac Lab X-Trainer (2 cubes, PhysX CPU + GPU render) | `oracle` (privileged state) | **2 / 2** | 29 / 105 | — | 43.2 s wall time; verifies key-to-IK execution chain |
+| Zero-GPU Task 1 sorting sim (3 clean + 3 dirty parts) | `openai:gpt-6.1-terra` | **6 / 6** | 50 / 300 | 2.32 s | 122.2 s wall time, 0 parse errors |
+| Latency probe (`scripts/bench_realtime.js`) | `gpt-realtime-2.1` vs `gpt-6.1-terra` | — | 5 single-frame trials | 1.4 s vs 2.2 s | Realtime cuts latency ~35% but misses visual alignment (0/4 vs 5/5 correct direction) |
 
----
+## Status
 
-## Quick Start (Zero-GPU Local Verification)
+| Part | State |
+| --- | --- |
+| Cell server, key protocol, screen, viewer, E-stop and human takeover | working, unit-tested |
+| Zero-GPU Task 1 sorting sim (3 clean + 3 dirty parts, blue and red box, two arms) | working; **6/6** with `gpt-6.1-terra` and 5/5 seeds with oracle |
+| Screen agent: HTTP screen (default) and its own Chrome screen via DevTools (no npm deps) | working, tested end to end with oracle and live `gpt-6.1-terra` |
+| Model providers: OpenAI, DashScope (Qwen), OpenRouter, Gemini, OpenAI-compatible local server | tested live with OpenAI (`gpt-6.1-terra` & `gpt-realtime-2.1`) and unit-tested with mocks |
+| Isaac Lab X-Trainer cell (`backend/xtrainer_cell_server.py`) | working on 2-cube sort (**2/2** with `gpt-6.1-terra` & oracle, CPU physics + single-GPU render); irregular 6-part rim grasping & dual-arm handoff in progress |
+| Real-time audio/video streaming (`scripts/bench_realtime.js`) | benchmarked on `gpt-realtime-2.1`; full streaming session on roadmap |
+| Support-aware retry middleware (`src/stream-session.js`, `python/robosky/probe.py`) | unit-tested here; full X-Trainer & LIBERO evaluations in paper in preparation |
 
-RoboSky ships with a zero-dependency mock robot cell covering all 4 regimes of the 2×2 framework (`in_support_changed`, `in_support_sticky`, `support_escape`, `deadzone_trap`), plus full automated tests.
+## Quick start (no GPU)
 
 ```bash
-git clone https://github.com/phy17/RoboSky.git
-cd RoboSky
+git clone https://github.com/phy17/RoboSky.git && cd RoboSky
+pip install numpy pillow scipy          # Node >= 20 needs no packages
 
-# Run full unit + end-to-end closed-loop tests (Node.js >= 20, Python 3)
-npm test
+npm run test:py && npm test             # 20 Python + 14 Node tests, includes a full oracle run
 
-# Run an end-to-end support-escape recovery episode locally
-node scripts/demo_cli.js --backend mock --scenario support_escape
-
-# Test dead-zone trap detection (Re-Probe aborts with 0 wasted VLA retries)
-node scripts/demo_cli.js --backend mock --scenario deadzone_trap
+python3 scripts/run_cell.py --port 8780 # the cell: http://127.0.0.1:8780/view to watch
 ```
 
-### Connecting a Streaming Multimodal LLM (Local `Qwen4-35B-A3B` / `DeepSeek-Flash` / `GPT-6.1 Terra`)
-
-Any OpenAI-compatible vision-language endpoint (e.g., local **vLLM / Ollama / MLX** serving `Qwen4-35B-A3B` or `Qwen3-VL`, or cloud **DeepSeek-V4.1-Flash** / **GPT-6.1 Terra**) plugs directly into `RoboSkySession`:
+In a second terminal, let something operate it:
 
 ```bash
-node scripts/demo_cli.js \
-  --backend mock \
-  --scenario support_escape \
-  --provider openai_compat \
-  --api-url http://127.0.0.1:8000/v1/chat/completions \
-  --model Qwen4-35B-A3B
+# scripted oracle (reads privileged state, not pixels) - checks the whole key path
+node scripts/screen_agent.js --cell http://127.0.0.1:8780 --policy oracle
+
+# Qwen through Alibaba Cloud Model Studio, looking at the screen
+DASHSCOPE_API_KEY=... node scripts/screen_agent.js --provider dashscope --model qwen3-vl-plus
+
+# a local model served by vLLM / Ollama / LM Studio, watching its own headless Chrome screen
+node scripts/screen_agent.js --provider local --api-url http://127.0.0.1:8000/v1/chat/completions \
+     --model <served-model-name> --screen chrome          # --screen chrome-window to see it
 ```
 
----
+Each run writes `runs/<time>_<policy>/trace.jsonl` (per turn: capture, model and press latency,
+keys, the model's one-line reasoning, the cell's result) and `summary.json`; `--save-frames` also
+keeps every screenshot the model saw.
 
-## Repository Structure
+## The cell
+
+**Screen.** Top camera with a ring per gripper (blue `L`, orange `R`; the label is the fingertip
+height). When the camera looks at the table at an angle, a dashed line drops from the ring to a
+filled dot: the table point straight below the fingertips, which is what has to sit on a part.
+On the right: the active arm's wrist camera and status chips (active arm, steps, gripper
+`OPEN/CLOSED + PART`, heights, parts per box, task done). At the bottom: the result of the last keys.
+
+**Keys.** One key, one step, defined in `python/robosky/cell/keys.py` and mirrored in `src/cell-keys.js`:
+
+| key | action | key | action |
+| --- | --- | --- | --- |
+| `1` / `2` | make the left / right arm active | `r` / `f` | up / down 2 cm |
+| `w` `s` `a` `d` | 2 cm toward top / bottom / left / right of the top image | `q` / `e` | rotate 15 degrees |
+| `g` | grasp (an empty grasp reopens) | `o` | open |
+| `h` | both arms home | | |
+
+**HTTP.** `GET /api/screen.jpg`, `POST /api/step {"keys": "w*3 a g"}`, `GET /api/state`, `POST /api/estop`,
+`/agent` (the agent's own page), `/view` (watchers; `?control=1` to take over). The server binds to
+127.0.0.1 and has no authentication: reach a remote cell through an SSH tunnel.
+
+**Safety.** A batch is validated before any key runs; E-STOP refuses every key until Resume; a key
+from a human viewer gives the human control for 3 s and the agent's keys are refused meanwhile;
+every agent turn carries an epoch token, so a model reply that arrives after an operator stop is dropped.
+
+## The agent loop
+
+Per turn: capture the screen, make **one** model call with the screenshot and a short text history,
+validate the keys, press them, read the result. From Opensky: thinking switched off where the
+provider allows it, small JSON replies, at most 8 keys per batch, a fresh screenshot after every
+batch, cancellation by epoch. Added for robots: the "screen did not change" and oscillation warnings
+fed back to the model, a stop after repeated refusals, and a "done" claim is checked against the cell.
+
+Where to run it: next to the cell. Measured from our lab Mac to the GPU server, a 150 KB screenshot
+costs about 0.36 s and a key batch about 0.12 s per turn, against about 1 to 3 s for the model call.
+Run the agent on the GPU machine and only open `/view` remotely.
+
+## Isaac Lab X-Trainer Task 1
+
+`backend/xtrainer_cell_server.py` wraps the leisaac X-Trainer `task1` scene (good parts into the blue
+KLT, dirty parts into the red KLT). Move keys run damped-least-squares IK on the PhysX Jacobian of the
+fingertip midpoint while holding the wrist orientation; key directions are calibrated from the real top
+camera. On a shared machine:
+
+```bash
+bash scripts/run_xtrainer_cell.sh <gpu> 8780 <seed>   # refuses to start below 12 GB free on that GPU,
+                                                     # single-GPU render and physics, nice 10, pinned cores
+node scripts/screen_agent.js --cell http://127.0.0.1:8780 --policy oracle
+ssh -L 8780:127.0.0.1:8780 <gpu-host>                # then open http://127.0.0.1:8780/view locally
+```
+
+## Repository layout
 
 ```text
-RoboSky/
-├── src/
-│   ├── robot-commands.js       # Unified [0..1000] robot primitive schema + local fast-path parser
-│   ├── stream-session.js       # Skydive/Opensky-style streaming orchestrator + episodic memory
-│   ├── safety-guard.js         # Epoch-based barge-in preemption, workspace bounds, hard E-Stop
-│   ├── support-probe-client.js # Zero-failure 2x2 support probe interpreter & E[Cost(C)] model
-│   └── robot-bridge.js         # Unified HTTP/JSON-RPC robot driver (mock / Isaac Lab / real arm)
-├── backend/
-│   ├── mock_robot_server.py    # Zero-GPU 2x2 tabletop simulator exposing live SVG frames & /execute
-│   └── xtrainer_bridge_server.py # Isaac Lab X-Trainer + frozen pi0.5 + RGB homography adapter
-├── scripts/
-│   └── demo_cli.js             # End-to-end CLI runner
-└── test/
-    └── robosky.test.js         # Automated unit & closed-loop integration tests
+python/robosky/cell/      keys.py, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py
+python/robosky/           probe.py, rgb_perception.py, sweep_planner.py (support-aware retry tools)
+src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
+                          stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
+backend/                  xtrainer_cell_server.py (Isaac Lab), mock_robot_server.py (2x2 retry mock)
+scripts/                  run_cell.py, screen_agent.js, run_xtrainer_cell.sh, make_video.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+demo/                     recorded Isaac Lab & zero-GPU sorting videos + animated README previews
+prompts/                  opensky_cell_operator.md (drive the cell with the Opensky desktop app)
+python/tests/, test/      Python and Node tests
 ```
 
----
+## Support-aware retry middleware
 
-## Roadmap
+The earlier part of RoboSky targets frozen VLAs (pi0 / pi0.5) that leave their training support after a
+failed grasp. A zero-failure-data probe, calibrated only on normal demonstrations, flags such states:
 
-- [x] Core streaming robot harness, `[0..1000]` primitive schema, epoch-based E-Stop & safety guard
-- [x] Zero-failure 2×2 support probe engine (`Pre-Probe → Sweep → Re-Probe`) & human-cost model
-- [x] Zero-GPU local mock backend + full end-to-end CI test suite
-- [ ] Full Isaac Lab X-Trainer live camera streamer & real-time WebSocket operator overlay UI
-- [ ] Direct Gemini Live / OpenAI Realtime bidirectional audio-video streaming adapters for physical cells
-- [ ] Real-robot induced-OOD evaluation protocol & benchmark release
+$$\text{OOD}(o) = \big(d_{\text{VLM}}(o) > q_{95}^{\text{ref}}\big) \lor \big(m_1(o) < q_{05}^{\text{ref}}\big) \lor \big(m_1(o) > q_{95}^{\text{ref}}\big)$$
 
----
+and a 2x2 rule (inside support? scene changed?) chooses retry, nudge, sweep back with Re-Probe, or abort.
+`npm run demo:mock` runs all four cases against a mock robot. The X-Trainer and LIBERO evaluations of
+this probe belong to a paper in preparation; their scripts are not in this repository yet.
 
-## Acknowledgments & Related Work
+## Acknowledgements
 
-- Inspired by **OpenAI Skydive** and the MIT-licensed open-source desktop agent **[Opensky](https://github.com/saadkamal/opensky)** (`saadkamal/opensky`).
-- Builds conceptually alongside **[Harness VLA](https://github.com/RLinf/RPent)** (steering frozen VLAs via memory-guided agents) and zero-failure runtime monitoring literature (**Sentinel/STAC**, **FAIL-Detect**, **FIPER**, **SAFE**, **VLA-FAIL**).
+- [Opensky](https://github.com/saadkamal/opensky) (MIT) for the desktop agent loop RoboSky adapts.
+  RoboSky is not affiliated with OpenAI; Skydive is OpenAI's product and only the inspiration here.
+- [Show-Harness](https://github.com/showlab/Show-Harness) (Apache-2.0) for semantic action units and the idea
+  of driving a robot through a key-operated interface (GUMI). RoboSky reimplements these ideas; it copies no code.
+- [Harness VLA](https://github.com/RLinf/RPent) for steering frozen VLAs as retryable primitives.
+- The X-Trainer Isaac Lab tasks come from leisaac / X-Trainer.
 
 ## License
 
-Released under the [MIT License](LICENSE).
+[MIT](LICENSE)

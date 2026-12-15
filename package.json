@@ -1,10 +1,13 @@
 {
   "name": "robosky",
-  "version": "0.1.0",
-  "description": "Real-time streaming multimodal LLM harness for robotic manipulation over frozen VLAs, zero-failure support probes, and analytic contact primitives.",
+  "version": "0.2.0",
+  "description": "Screen-and-keyboard harness that lets vision-language agents operate robot arms (Opensky-style), plus zero-failure VLA support probes.",
   "main": "src/stream-session.js",
   "scripts": {
-    "test": "node --test test/robosky.test.js",
+    "test": "node --test test/robosky.test.js test/screen-agent.test.js",
+    "test:py": "python3 -m unittest discover -s python/tests -v",
+    "cell:sim": "python3 scripts/run_cell.py --port 8780",
+    "agent:oracle": "node scripts/screen_agent.js --cell http://127.0.0.1:8780 --policy oracle",
     "demo:mock": "node scripts/demo_cli.js --backend mock",
     "mock:server": "python3 backend/mock_robot_server.py --port 8765"
   },

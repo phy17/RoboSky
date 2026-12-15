@@ -1,0 +1,93 @@
+/**
+ * Key protocol of the RoboSky cell, mirrored from python/robosky/cell/keys.py
+ * (a test keeps the two tables identical). One key press = one action unit.
+ */
+
+const STEP_CM = 2;
+const MAX_KEYS_PER_BATCH = 12;
+const MAX_REPEAT = 10;
+
+const KEY_TABLE = {
+  "1": ["SELECT_LEFT", "make the LEFT arm the active arm"],
+  "2": ["SELECT_RIGHT", "make the RIGHT arm the active arm"],
+  w: ["MV_FWD", "move the active gripper 2 cm toward the TOP of the top-camera image"],
+  s: ["MV_BACK", "move the active gripper 2 cm toward the BOTTOM of the top-camera image"],
+  a: ["MV_LEFT", "move the active gripper 2 cm toward the LEFT of the top-camera image"],
+  d: ["MV_RIGHT", "move the active gripper 2 cm toward the RIGHT of the top-camera image"],
+  r: ["MV_UP", "raise the active gripper 2 cm"],
+  f: ["MV_DOWN", "lower the active gripper 2 cm (it stops at the table)"],
+  q: ["ROTATE_CCW", "rotate the active gripper 15 degrees counter-clockwise"],
+  e: ["ROTATE_CW", "rotate the active gripper 15 degrees clockwise"],
+  g: ["GRASP", "close the active gripper (no-op if already closed)"],
+  o: ["RELEASE", "open the active gripper (no-op if already open)"],
+  h: ["HOME", "move BOTH arms back to their home pose"],
+};
+
+const TOKEN_TO_KEY = Object.fromEntries(Object.entries(KEY_TABLE).map(([k, [tok]]) => [tok, k]));
+const ITEM = /^([A-Za-z0-9_]+)(?:\*(\d+))?$/;
+
+function keyFor(item) {
+  const raw = String(item).trim();
+  const low = raw.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(KEY_TABLE, low)) return low;
+  const up = raw.toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(TOKEN_TO_KEY, up)) return TOKEN_TO_KEY[up];
+  throw new Error(`unknown key "${raw}"; allowed keys: ${Object.keys(KEY_TABLE).join(" ")}`);
+}
+
+/**
+ * Parse "1 w*3 a f f g" (or an array) into validated keys. The whole batch is refused if
+ * any item is invalid or it expands past the batch limit, so a malformed reply never
+ * moves the robot part-way.
+ */
+function parseKeySequence(input, { maxKeys = MAX_KEYS_PER_BATCH, maxRepeat = MAX_REPEAT } = {}) {
+  if (input == null) return [];
+  let items;
+  if (typeof input === "string") items = input.trim().split(/[\s,]+/).filter(Boolean);
+  else if (Array.isArray(input)) {
+    items = [];
+    for (const it of input) {
+      if (typeof it !== "string") throw new Error(`key items must be strings, got ${typeof it}`);
+      items.push(...it.trim().split(/[\s,]+/).filter(Boolean));
+    }
+  } else throw new Error("keys must be a string like 'w*3 a g' or a list of keys");
+  const keys = [];
+  for (const item of items) {
+    const m = ITEM.exec(item);
+    if (!m) throw new Error(`cannot parse "${item}"; use forms like "w", "w*3" or "MV_FWD"`);
+    const n = Number(m[2] || 1);
+    if (!Number.isInteger(n) || n < 1 || n > maxRepeat) throw new Error(`repeat count in "${item}" must be 1..${maxRepeat}`);
+    const k = keyFor(m[1]);
+    for (let i = 0; i < n; i++) keys.push(k);
+  }
+  if (keys.length > maxKeys) throw new Error(`batch has ${keys.length} keys; at most ${maxKeys} per turn`);
+  return keys;
+}
+
+/** Key table as prompt text. */
+function keyTableText() {
+  return Object.entries(KEY_TABLE)
+    .map(([k, [tok, desc]]) => `  ${k.padEnd(2)} ${tok.padEnd(12)} ${desc}`)
+    .join("\n");
+}
+
+/** Net planar displacement (in key steps) of a list of keys; used to detect oscillation. */
+function netMove(keys) {
+  let x = 0;
+  let y = 0;
+  let z = 0;
+  let moves = 0;
+  for (const k of keys) {
+    if (k === "w") y += 1;
+    else if (k === "s") y -= 1;
+    else if (k === "d") x += 1;
+    else if (k === "a") x -= 1;
+    else if (k === "r") z += 1;
+    else if (k === "f") z -= 1;
+    else continue;
+    moves += 1;
+  }
+  return { x, y, z, moves };
+}
+
+module.exports = { KEY_TABLE, TOKEN_TO_KEY, STEP_CM, MAX_KEYS_PER_BATCH, MAX_REPEAT, parseKeySequence, keyTableText, netMove };

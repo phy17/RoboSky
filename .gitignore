@@ -7,4 +7,7 @@ __pycache__/
 *.npz
 *.pt
 *.mp4
+!demo/*.mp4
 *.webm
+runs/
+logs/

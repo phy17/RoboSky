@@ -17,7 +17,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Run RoboSky unit & closed-loop mock tests
+      - name: Install Python dependencies
+        run: python3 -m pip install numpy scipy pillow
+      - name: Python unit tests (cell, sorting sim, probe, homography, sweep planner)
+        run: python3 -m unittest discover -s python/tests -v
+      - name: Node tests (harness, screen agent, end-to-end oracle run on the sim cell)
         run: npm test
-      - name: Check Python backend syntax
-        run: python3 -m py_compile backend/mock_robot_server.py backend/xtrainer_bridge_server.py
+      - name: Check syntax of Isaac Lab entry points (not executed in CI)
+        run: python3 -m py_compile backend/mock_robot_server.py backend/xtrainer_cell_server.py python/robosky/cell/xtrainer_isaac.py scripts/diag_xtrainer_ik.py

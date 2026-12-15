@@ -6,10 +6,10 @@
  *   POST /execute -> { step } -> { ok, status, metrics, observation }
  *   POST /estop   -> { reason } -> { ok: true }
  *
- * Supported backends:
- *   - mock           : Local zero-GPU simulator (backend/mock_robot_server.py)
- *   - isaac_xtrainer : Isaac Lab X-Trainer + frozen pi0.5 + zero-GT RGB sweep primitive
- *   - real_arm       : Physical bimanual / single-arm controller exposing the same contract
+ * Backends:
+ *   - mock : local zero-GPU simulator (backend/mock_robot_server.py)
+ *   - any robot controller exposing the same contract (an Isaac Lab X-Trainer adapter with a
+ *     frozen pi0.5 policy is planned; the key-driven X-Trainer cell is backend/xtrainer_cell_server.py)
  */
 
 class RobotBridge {

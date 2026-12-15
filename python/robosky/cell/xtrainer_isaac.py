@@ -1,0 +1,703 @@
+"""Isaac Lab X-Trainer backend for the RoboSky cell (Task 1: sort good / dirty parts).
+
+Import this module only inside a running Isaac Sim app (after ``AppLauncher``); the
+launcher is ``backend/xtrainer_cell_server.py``.
+
+Each key is grounded into motion of the dual-arm X-Trainer:
+
+* MV_* keys move the active arm's fingertip midpoint by 2 cm with damped-least-squares IK
+  on the PhysX Jacobian (the same controller our retry experiments used for contact
+  sweeps), while the wrist keeps its home orientation (``orient="hold"``) or is left free
+  (``orient="free"``, position-only IK with a null-space pull to the home posture).
+* GRASP / RELEASE command the two finger joints; a grasp that closes on nothing reopens.
+* Directions are calibrated from the real top camera: ``w`` is whichever world axis moves
+  the gripper toward the top of the TOP image, and so on.
+
+The scene, success test and box geometry come from the ``task1`` env of leisaac
+(X-Trainer), with the policy's own prompt: good parts -> blue box (KLT_good),
+dirty parts -> red box (KLT_bad).
+"""
+from __future__ import annotations
+
+import math
+import random
+
+import gymnasium as gym
+import numpy as np
+import torch
+from isaaclab.managers import SceneEntityCfg
+from isaaclab.utils.math import axis_angle_from_quat, matrix_from_quat, quat_apply, quat_conjugate, quat_from_euler_xyz, quat_mul
+from isaaclab_tasks.utils import parse_env_cfg
+
+import leisaac  # noqa: F401  (registers the tasks)
+import leisaac.tasks  # noqa: F401
+from leisaac.tasks.task1.mdp.observations import object_in_container
+
+from .keys import STEP_M, YAW_STEP_DEG
+
+TASK_TEXT = "Put the good (clean) parts into the BLUE box and the dirty parts into the RED box."
+BOX_OF = {"blue": "KLT_good", "red": "KLT_bad"}
+
+
+def _never_done(env):
+    return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+
+def _u8(t) -> np.ndarray:
+    a = t[0].detach().cpu().numpy()
+    if a.dtype != np.uint8:
+        a = (a * 255.0 if float(a.max()) <= 1.0 else a).clip(0, 255).astype(np.uint8)
+    return a[..., :3]
+
+
+class XTrainerIsaacBackend:
+    name = "xtrainer_isaac_task1"
+    task = TASK_TEXT
+
+    def __init__(self, device: str = "cuda:0", seed: int = 0, orient: str = "hold",
+                 tol_m: float = 0.004, max_iters: int = 12, arm_gain: float = 4.0, grip_stiffness: float = 2000.0,
+                 parts_mode: str = "cubes", cube_size: float = 0.045):
+        self.orient = orient
+        self.tol_m = tol_m
+        self.max_iters = max_iters
+        self.debug = None  # set to a list to record IK iterations
+        cfg = parse_env_cfg("task1", device=device, num_envs=1)
+        cfg.use_teleop_device("xtrainerleader")  # absolute joint-position actions (16)
+        # Key-driven control tuning (this cell only; scene and parts untouched): stiffer arm
+        # joints so each 2 cm key settles in fewer physics steps, and a firmer gripper (up to
+        # its 50 N effort limit) so a grasped part does not slip out while lifting.
+        acts = cfg.scene.robot.actuators
+        for name in ("xtrainer_shoulder", "xtrainer_forearm"):
+            acts[name].stiffness = float(acts[name].stiffness) * arm_gain
+            acts[name].damping = float(acts[name].damping) * (arm_gain ** 0.5)
+        acts["xtrainer_gripper"].stiffness = grip_stiffness
+        acts["xtrainer_gripper"].damping = grip_stiffness * 0.05
+        cfg.seed = seed
+        if hasattr(cfg, "enable_visualization"):
+            cfg.enable_visualization = False
+        P = dict(cfg.terminations.success.params)
+        self.good = [c.name for c in P["good_objects_cfg"]]
+        self.bad = [c.name for c in P["bad_objects_cfg"]]
+        self.offsets = dict(P.get("object_offsets", {}))
+        self.xr, self.yr, self.zr = P["x_range"], P["y_range"], P["z_range"]
+        cfg.terminations.success.func = _never_done
+        cfg.terminations.success.params = {}
+        cfg.terminations.time_out = None
+        cfg.episode_length_s = 1.0e6
+        cfg.recorders = None
+        self.parts_mode = parts_mode
+        self.cube_size = cube_size
+        if parts_mode == "cubes":
+            # Easy-to-grasp stand-ins for the bowl-shaped Nova parts: a WHITE (clean) and a BLACK
+            # (dirty) 4.5 cm cube. Same robot, table, boxes, cameras and box-membership test.
+            import isaaclab.sim as sim_utils
+            from isaaclab.assets import RigidObjectCfg
+
+            for name, color, x in (("cube_white", (0.93, 0.93, 0.93), 0.70), ("cube_black", (0.04, 0.04, 0.04), 0.40)):
+                setattr(cfg.scene, name, RigidObjectCfg(
+                    prim_path="{ENV_REGEX_NS}/" + name,
+                    spawn=sim_utils.CuboidCfg(
+                        size=(cube_size, cube_size, cube_size),
+                        rigid_props=sim_utils.RigidBodyPropertiesCfg(),
+                        mass_props=sim_utils.MassPropertiesCfg(mass=0.05),
+                        collision_props=sim_utils.CollisionPropertiesCfg(),
+                        visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=color, roughness=0.6),
+                        physics_material=sim_utils.RigidBodyMaterialCfg(static_friction=1.2, dynamic_friction=1.0),
+                    ),
+                    init_state=RigidObjectCfg.InitialStateCfg(pos=(x, -0.6, 0.3)),
+                ))
+        self.env = gym.make("task1", cfg=cfg).unwrapped
+        self.dev = self.env.device
+        self.robot = self.env.scene["robot"]
+        self.origin = self.env.scene.env_origins[0]
+        J, B = list(self.robot.joint_names), list(self.robot.body_names)
+        self.ids = {}
+        for arm, k in (("left", 1), ("right", 2)):
+            self.ids[arm] = {
+                "arm": [J.index(f"J{k}_{i}") for i in range(1, 7)],
+                "grip": [J.index(f"J{k}_7"), J.index(f"J{k}_8")],
+                "f1": B.index(f"J{k}_7"), "f2": B.index(f"J{k}_8"),
+                "wrist": B.index(f"J{k}_6"), "base": B.index(f"J{k}_1"),
+            }
+        self.act_idx = self.ids["left"]["arm"] + self.ids["left"]["grip"] + self.ids["right"]["arm"] + self.ids["right"]["grip"]
+        self.jac_off = 1 if self.robot.is_fixed_base else 0
+        lim = self.robot.data.soft_joint_pos_limits[0]
+        self.q_lo, self.q_hi = lim[:, 0] + 0.02, lim[:, 1] - 0.02
+        self.novas = self.good + self.bad  # the task's own six bowl-shaped parts
+        if parts_mode == "cubes":
+            self.good, self.bad = ["cube_white"], ["cube_black"]
+            self.task = "Put the WHITE (clean) cube into the BLUE box and the BLACK (dirty) cube into the RED box."
+        self.parts = self.good + self.bad
+        self.kind = {n: "clean" for n in self.good} | {n: "dirty" for n in self.bad}
+        if parts_mode == "cubes":
+            h = cube_size / 2
+            self.local_center = {n: torch.zeros(3, device=self.dev) for n in self.parts}
+            self.half_size = {n: [h, h, h] for n in self.parts}
+            self.local_points = {n: self._cube_points(h) for n in self.parts}
+        else:
+            self.local_center, self.half_size, self.local_points = self._part_geometry()
+        self._last_obs = None
+        self._dirty = True
+        self.reset(seed)
+
+    # -- low-level stepping --------------------------------------------------------
+    def _action(self) -> torch.Tensor:
+        return self.q_cmd[self.act_idx][None, :]
+
+    def _quiet_step(self, n: int = 1) -> None:
+        env = self.env
+        for _ in range(n):
+            env.action_manager.process_action(self._action())
+            for _ in range(env.cfg.decimation):
+                env._sim_step_counter += 1
+                env.action_manager.apply_action()
+                env.scene.write_data_to_sim()
+                env.sim.step(render=False)
+                env.scene.update(dt=env.physics_dt)
+
+    def _render(self) -> None:
+        for _ in range(2):  # cameras run at 30 Hz, an env step is 1/60 s
+            self._last_obs = self.env.step(self._action())[0]
+
+    # -- geometry ------------------------------------------------------------------
+    def _finger_tips_local(self) -> dict:
+        """For each finger link, the centre of the bottom face of its bounding box, in the link frame.
+
+        The finger links' origins sit on an edge of the finger, centimetres away from the pad
+        (measured: 2.4 cm sideways, about 8 cm up), so the fingertips come from the finger's
+        bounding box, oriented by the current (home) pose to tell which face is the bottom.
+        """
+        tips = {}
+        try:
+            import itertools
+
+            import omni.usd
+            from pxr import Usd, UsdGeom
+
+            stage = omni.usd.get_context().get_stage()
+            bbc = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy"], useExtentsHint=False)
+            links = list(self.robot.root_physx_view.link_paths[0])
+            for arm in ("left", "right"):
+                for key in ("f1", "f2"):
+                    b = self.ids[arm][key]
+                    name = self.robot.body_names[b]
+                    path = next(p for p in links if p.endswith("/" + name))
+                    rng = bbc.ComputeUntransformedBound(stage.GetPrimAtPath(path)).ComputeAlignedRange()
+                    lo, hi = rng.GetMin(), rng.GetMax()
+                    corners = torch.tensor([[(lo, hi)[i][0], (lo, hi)[j][1], (lo, hi)[k][2]] for i, j, k in itertools.product((0, 1), repeat=3)],
+                                           device=self.dev, dtype=torch.float32)
+                    q = self.robot.data.body_link_quat_w[0, b][None].expand(8, 4)
+                    W = quat_apply(q, corners) + self.robot.data.body_link_pos_w[0, b]
+                    low = corners[torch.argsort(W[:, 2])[:4]]  # the four lowest corners = the pad's bottom face
+                    tips[(arm, key)] = low.mean(0)
+                    print(f"[robosky-cell] {arm} {name}: fingertip offset in link frame {[round(float(v), 4) for v in tips[(arm, key)]]}", flush=True)
+        except Exception as e:
+            print(f"[robosky-cell] finger geometry from USD failed ({e}); using link origins", flush=True)
+        return tips
+
+    def _finger_tip_w(self, arm: str, key: str) -> torch.Tensor:
+        """World position of one finger's pad tip."""
+        b = self.ids[arm][key]
+        p = self.robot.data.body_link_pos_w[0, b]
+        loc = self.finger_tip_local.get((arm, key))
+        if loc is None:
+            return p
+        return p + quat_apply(self.robot.data.body_link_quat_w[0, b][None], loc[None])[0]
+
+    def _tip(self, arm: str) -> torch.Tensor:
+        """Fingertip midpoint in the env frame: the point every key moves and every height refers to."""
+        return 0.5 * (self._finger_tip_w(arm, "f1") + self._finger_tip_w(arm, "f2")) - self.origin
+
+    def _part_geometry(self, max_points: int = 2000):
+        """Per part, from the USD meshes, in the part's body frame: centre, half sizes and a
+        point cloud of the mesh vertices.
+
+        The parts are bowls: grasping pinches the rim, so the grasp point comes from the mesh,
+        not from the task's ``object_offsets`` (those serve its box-membership test).
+        """
+        centers, halves, points = {}, {}, {}
+        try:
+            import omni.usd
+            from pxr import Usd, UsdGeom
+
+            stage = omni.usd.get_context().get_stage()
+            xc = UsdGeom.XformCache(Usd.TimeCode.Default())
+            bbc = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy"], useExtentsHint=False)
+            rng = np.random.default_rng(0)
+            for n in self.parts:
+                body = stage.GetPrimAtPath(self.env.scene[n].root_physx_view.prim_paths[0])
+                box = bbc.ComputeUntransformedBound(body).ComputeAlignedRange()  # validated: matches the task's centres
+                blo, bhi = np.array(box.GetMin()), np.array(box.GetMax())
+                centers[n] = torch.tensor((blo + bhi) / 2, device=self.dev, dtype=torch.float32)
+                halves[n] = ((bhi - blo) / 2).tolist()
+                body_w = xc.GetLocalToWorldTransform(body).RemoveScaleShear()  # physics pose: rotation + translation
+                inv_body = np.array(body_w.GetInverse())
+                chunks = []
+                for prim in Usd.PrimRange(body):
+                    if not prim.IsA(UsdGeom.Mesh):
+                        continue
+                    pts = UsdGeom.Mesh(prim).GetPointsAttr().Get()
+                    if not pts:
+                        continue
+                    m = np.array(xc.GetLocalToWorldTransform(prim)) @ inv_body  # USD uses row vectors
+                    a = np.hstack([np.asarray(pts, dtype=np.float64), np.ones((len(pts), 1))]) @ m
+                    chunks.append(a[:, :3])
+                if not chunks:
+                    continue
+                P = np.concatenate(chunks)
+                inside = np.all((P >= blo - 0.005) & (P <= bhi + 0.005), axis=1)  # drop stray meshes
+                P = P[inside]
+                if len(P) < 50:
+                    print(f"[robosky-cell] {n}: only {len(P)} mesh points inside its bounds; rim grasp falls back to the centre", flush=True)
+                    continue
+                if len(P) > max_points:
+                    P = P[rng.choice(len(P), max_points, replace=False)]
+                points[n] = torch.tensor(P, device=self.dev, dtype=torch.float32)
+                print(f"[robosky-cell] {n}: {len(P)} mesh points ({int((~inside).sum())} stray dropped)", flush=True)
+        except Exception as e:  # fall back to the task offsets
+            print(f"[robosky-cell] part geometry from USD failed ({e}); using task offsets", flush=True)
+        return centers, halves, points
+
+    def _cube_points(self, h: float, n: int = 7) -> torch.Tensor:
+        """Points on the six faces of a cube of half size h (body frame)."""
+        g = torch.linspace(-h, h, n)
+        a, b = torch.meshgrid(g, g, indexing="ij")
+        faces = []
+        for axis in range(3):
+            o = [k for k in range(3) if k != axis]
+            for sgn in (-h, h):
+                f = torch.zeros(n * n, 3)
+                f[:, axis] = sgn
+                f[:, o[0]], f[:, o[1]] = a.flatten(), b.flatten()
+                faces.append(f)
+        return torch.cat(faces).to(self.dev)
+
+    def _layout_cubes(self, seed) -> None:
+        """Put the cubes on the table and park the six Nova parts out of view.
+
+        First, easy layout: the black cube on the left half (the left arm reaches it and the red
+        box), the white cube on the right half (right arm, blue box), so no hand-over is needed.
+        """
+        rng = random.Random(0 if seed is None else int(seed))
+        z = self.table_z + self.cube_size / 2 + 0.002
+        regions = {"cube_black": ((0.30, 0.50), (-0.28, -0.08)), "cube_white": ((0.62, 0.85), (-0.28, -0.08))}
+        zero = torch.zeros(1, 6, device=self.dev)
+        for name, ((x0, x1), (y0, y1)) in regions.items():
+            x, y, yaw = rng.uniform(x0, x1), rng.uniform(y0, y1), 0.0  # square to the fingers
+            pose = torch.tensor([[x, y, z, math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]], device=self.dev)
+            pose[:, :3] += self.origin
+            self.env.scene[name].write_root_pose_to_sim(pose)
+            self.env.scene[name].write_root_velocity_to_sim(zero)
+        for k, n in enumerate(self.novas):  # parked out of the cameras' view, floating with gravity off
+            obj = self.env.scene[n]
+            try:
+                view = obj.root_physx_view
+                view.set_disable_gravities(torch.ones(view.count, dtype=torch.uint8), torch.arange(view.count, dtype=torch.int32))
+            except Exception as e:  # without it they fall away; they are re-parked at every reset
+                if k == 0:
+                    print(f"[robosky-cell] could not disable gravity on parked parts ({e})", flush=True)
+            pose = torch.tensor([[-0.6 - 0.15 * k, -0.9, 0.3, 1.0, 0.0, 0.0, 0.0]], device=self.dev)
+            pose[:, :3] += self.origin
+            obj.write_root_pose_to_sim(pose)
+            obj.write_root_velocity_to_sim(zero)
+        self._quiet_step(40)
+
+    def _part_points(self, name: str) -> torch.Tensor | None:
+        """The part's mesh points in the env frame (current pose), or None."""
+        P = self.local_points.get(name)
+        if P is None:
+            return None
+        a = self.env.scene[name]
+        q = a.data.root_quat_w[0][None].expand(len(P), 4)
+        return quat_apply(q, P) + a.data.root_pos_w[0] - self.origin
+
+    def _part_dist(self, arm: str, name: str) -> float:
+        """Distance from the fingertip midpoint to the part's surface (mesh points)."""
+        P = self._part_points(name)
+        tip = self._tip(arm)
+        if P is None:
+            return float(torch.linalg.norm(self._center(name) - tip))
+        return float(torch.linalg.norm(P - tip, dim=1).min())
+
+    def _closing_axis(self, arm: str) -> torch.Tensor:
+        i = self.ids[arm]
+        p = self.robot.data.body_link_pos_w[0]
+        ax = (p[i["f2"]] - p[i["f1"]]).clone()
+        ax[2] = 0.0
+        return ax / torch.linalg.norm(ax).clamp(min=1e-6)
+
+    def _rim_grasp(self, arm: str, name: str) -> tuple[list, float]:
+        """Where to put the fingertips to pinch the bowl's rim with this arm.
+
+        Takes the rim (mesh points within 1.2 cm of the part's top), keeps the rim points on the
+        line through the bowl centre along the gripper's closing axis, and picks the wall on the
+        side facing the arm. The fingertips go 1.5 cm below the rim top: one finger inside the
+        bowl, one outside, the wall between them.
+        """
+        if self.parts_mode == "cubes":  # cubes: straight down over the centre, fingertips 1.5 cm up
+            c = self._center(name)
+            return [round(float(c[0]), 4), round(float(c[1]), 4)], round(self.grasp_z, 4)
+        P = self._part_points(name)
+        if P is None:
+            c = self._center(name)
+            return [float(c[0]), float(c[1])], max(float(c[2]), self.grasp_z)
+        top = float(P[:, 2].max())
+        rim = P[P[:, 2] > top - 0.012]
+        ctr = 0.5 * (P[:, :2].min(0).values + P[:, :2].max(0).values)
+        ax = self._closing_axis(arm)[:2]
+        d = rim[:, :2] - ctr
+        along = d @ ax
+        perp = torch.linalg.norm(d - along[:, None] * ax[None], dim=1)
+        side = 1.0 if float((self._tip(arm)[:2] - ctr) @ ax) >= 0 else -1.0
+        mask = (perp < 0.012) & (along * side > 0.01)
+        if not bool(mask.any()):
+            mask = along * side > 0
+        if not bool(mask.any()):
+            mask = torch.ones_like(along, dtype=torch.bool)
+        k = int(torch.argmax(torch.where(mask, along * side, torch.full_like(along, -1e9))))
+        wall = rim[k, :2] - side * 0.003 * ax  # a hair inward: the wall's mid-thickness
+        z = max(top - 0.015, self.floor_z)
+        return [round(float(wall[0]), 4), round(float(wall[1]), 4)], round(z, 4)
+
+    def _center(self, name: str) -> torch.Tensor:
+        a = self.env.scene[name]
+        if name in self.local_center:
+            off = self.local_center[name]
+        else:
+            off = torch.tensor(self.offsets.get(name, (0.0, 0.0, 0.0)), device=self.dev, dtype=torch.float32)
+        return a.data.root_pos_w[0] + quat_apply(a.data.root_quat_w[0][None], off[None])[0] - self.origin
+
+    def _box_center(self, color: str) -> torch.Tensor:
+        return self.env.scene[BOX_OF[color]].data.root_pos_w[0] - self.origin
+
+    def _in_box(self, name: str) -> str | None:
+        for color, box in BOX_OF.items():
+            inside = object_in_container(
+                env=self.env, object_cfg=SceneEntityCfg(name), container_cfg=SceneEntityCfg(box),
+                x_range=self.xr, y_range=self.yr, z_range=self.zr,
+                object_offset=self.offsets.get(name, (0.0, 0.0, 0.0)), verbose=False,
+            )
+            if bool(inside[0]):
+                return color
+        return None
+
+    def _project(self, pts_env: torch.Tensor) -> np.ndarray:
+        """Project env-frame points into TOP camera pixels (u, v); NaN behind the camera."""
+        cam = self.env.scene["top"].data
+        K = cam.intrinsic_matrices[0]
+        R = matrix_from_quat(cam.quat_w_ros[0])          # camera -> world, ROS axes
+        pc = (pts_env + self.origin - cam.pos_w[0]) @ R    # world -> camera: R^T (p - t)
+        z = pc[:, 2:3]
+        uv = (pc[:, :2] / z.clamp(min=1e-6)) * torch.stack([K[0, 0], K[1, 1]]) + torch.stack([K[0, 2], K[1, 2]])
+        out = uv.detach().cpu().numpy()
+        out[(z[:, 0] <= 0).cpu().numpy()] = np.nan
+        return out
+
+    def _calibrate_keys(self) -> None:
+        """Pick, for each of w/s/a/d, the world axis that moves the gripper that way in the TOP image."""
+        p = self._tip("left")
+        pts = torch.stack([p, p + torch.tensor([0.05, 0, 0], device=self.dev), p + torch.tensor([0, 0.05, 0], device=self.dev)])
+        uv = self._project(pts)
+        dx, dy = uv[1] - uv[0], uv[2] - uv[0]
+        axes = {(1, 0): dx, (-1, 0): -dx, (0, 1): dy, (0, -1): -dy}
+        want = {"w": (0, -1), "s": (0, 1), "a": (-1, 0), "d": (1, 0)}  # image directions
+        self.key_dirs = {}
+        for k, img_dir in want.items():
+            best = max(axes, key=lambda ax: (axes[ax][0] * img_dir[0] + axes[ax][1] * img_dir[1]) / (np.linalg.norm(axes[ax]) + 1e-9))
+            self.key_dirs[k] = [float(best[0]), float(best[1])]
+
+    def _estimate_heights(self) -> None:
+        zs = torch.stack([self._center(n)[2] for n in self.novas])  # the Nova parts rest on the table
+        self.table_z = float(zs.min()) - 0.010
+        self.floor_z = self.table_z + 0.008   # fingertips stop 8 mm above the table
+        self.grasp_z = self.table_z + (0.015 if self.parts_mode == "cubes" else 0.018)
+        box_z = max(float(self._box_center(c)[2]) for c in BOX_OF)
+        self.carry_z = max(self.table_z + 0.16, box_z + 0.14)
+
+    # -- episode -------------------------------------------------------------------
+    def reset(self, seed: int | None = None) -> None:
+        if seed is not None:
+            torch.manual_seed(int(seed))
+            np.random.seed(int(seed))
+        self.env.reset(seed=int(seed) if seed is not None else None)
+        jp = self.robot.data.default_joint_pos.clone()
+        self.robot.write_joint_state_to_sim(jp, torch.zeros_like(jp))
+        self.q_cmd = jp[0].clone()
+        self._quiet_step(60)
+        if not getattr(self, "finger_tip_local", None):
+            self.finger_tip_local = {}
+            self.finger_tip_local = self._finger_tips_local()
+        self.home_quat = {a: self.robot.data.body_link_quat_w[0, self.ids[a]["wrist"]].clone() for a in ("left", "right")}
+        self.home_tip = {a: self._tip(a).clone() for a in ("left", "right")}
+        self.yaw = {"left": 0.0, "right": 0.0}
+        self.target = {a: self.home_tip[a].clone() for a in ("left", "right")}
+        self.closed = {"left": False, "right": False}
+        self.holding = {"left": False, "right": False}
+        self._estimate_heights()
+        if self.parts_mode == "cubes":
+            self._layout_cubes(seed)
+        self._render()
+        self._calibrate_keys()
+
+    def hold(self) -> None:
+        """E-stop: freeze both arms where they are."""
+        q = self.robot.data.joint_pos[0]
+        for a in ("left", "right"):
+            self.q_cmd[self.ids[a]["arm"]] = q[self.ids[a]["arm"]]
+        self._quiet_step(5)
+
+    # -- control ---------------------------------------------------------------------
+    def _target_quat(self, arm: str) -> torch.Tensor:
+        yaw = torch.tensor([self.yaw[arm]], device=self.dev)
+        zero = torch.zeros(1, device=self.dev)
+        qz = quat_from_euler_xyz(zero, zero, yaw)[0]
+        return quat_mul(qz[None], self.home_quat[arm][None])[0]
+
+    def _settle(self, aj: list, max_steps: int = 20, vel_tol: float = 0.05) -> int:
+        """Step until the arm has caught up with its command (the PD actuators are soft)."""
+        for k in range(1, max_steps + 1):
+            self._quiet_step(1)
+            if k >= 3 and float(self.robot.data.joint_vel[0, aj].abs().max()) < vel_tol:
+                return k
+        return max_steps
+
+    def _ik_to(self, arm: str, p_target: torch.Tensor) -> float:
+        """Newton steps of damped least squares, each evaluated on the SETTLED arm.
+
+        Integrating IK on the measured state while the arm still lags its command makes it
+        overshoot (measured in scripts/diag_xtrainer_ik.py: 4-5 cm for a 2 cm key), so every
+        update waits for the arm to settle before the error is measured again.
+        """
+        i = self.ids[arm]
+        aj = i["arm"]
+        q_pref = self.robot.data.default_joint_pos[0, aj]
+        q_target = self._target_quat(arm)
+        err_p = float("inf")
+        for it in range(self.max_iters):
+            self._settle(aj)
+            jac = self.robot.root_physx_view.get_jacobians()[0]
+            Jw = jac[i["wrist"] - self.jac_off, 3:6, aj]
+            Jp = torch.zeros(3, len(aj), device=self.dev)
+            for key in ("f1", "f2"):
+                b = i[key]
+                r = self._finger_tip_w(arm, key) - self.robot.data.body_link_pos_w[0, b]
+                rx = torch.tensor([[0.0, -r[2], r[1]], [r[2], 0.0, -r[0]], [-r[1], r[0], 0.0]], device=self.dev)
+                Jp += 0.5 * (jac[b - self.jac_off, :3, aj] - rx @ jac[b - self.jac_off, 3:6, aj])
+            e_p = p_target - self._tip(arm)
+            err_p = float(torch.linalg.norm(e_p))
+            if self.orient == "hold":
+                q_cur = self.robot.data.body_link_quat_w[0, i["wrist"]]
+                e_r = axis_angle_from_quat(quat_mul(q_target[None], quat_conjugate(q_cur)[None]))[0]
+                err_r = float(torch.linalg.norm(e_r))
+            else:
+                e_r, err_r = None, 0.0
+            if self.debug is not None:
+                lag = float(torch.linalg.norm(self.q_cmd[aj] - self.robot.data.joint_pos[0, aj]))
+                self.debug.append({"it": it, "err_p": err_p, "err_r": err_r, "lag": lag})
+            if err_p < self.tol_m and err_r < 0.05:
+                break
+            e_p = e_p * min(1.0, 0.03 / max(err_p, 1e-9))
+            if self.orient == "hold":
+                Jr = Jw
+                w = 0.35
+                Jm = torch.cat([Jp, w * Jr], 0)
+                e = torch.cat([e_p, w * e_r * min(1.0, 0.4 / max(err_r, 1e-9))])
+                lam = 0.05
+                dq = Jm.T @ torch.linalg.solve(Jm @ Jm.T + lam ** 2 * torch.eye(6, device=self.dev), e)
+            else:
+                lam = 0.06
+                Jpinv = Jp.T @ torch.linalg.solve(Jp @ Jp.T + lam ** 2 * torch.eye(3, device=self.dev), torch.eye(3, device=self.dev))
+                q_cur_a = self.robot.data.joint_pos[0, aj]
+                dq = Jpinv @ e_p + 0.03 * ((torch.eye(6, device=self.dev) - Jpinv @ Jp) @ (q_pref - q_cur_a))
+            dq = dq.clamp(-0.15, 0.15)
+            self.q_cmd[aj] = torch.maximum(torch.minimum(self.q_cmd[aj] + dq, self.q_hi[aj]), self.q_lo[aj])
+        self._settle(aj)
+        return float(torch.linalg.norm(p_target - self._tip(arm)))
+
+    def _set_grip(self, arm: str, close: bool, steps: int = 45) -> None:
+        g = self.ids[arm]["grip"]
+        c = 0.04 if close else 0.0
+        self.q_cmd[g[0]], self.q_cmd[g[1]] = -c, c
+        self._quiet_step(steps)
+
+    def _nearest_part(self, arm: str) -> tuple[str | None, float]:
+        """The part whose surface is closest to the fingertips, and that distance."""
+        best, bd = None, float("inf")
+        for n in self.parts:
+            d = self._part_dist(arm, n)
+            if d < bd:
+                best, bd = n, d
+        return best, bd
+
+    HOLD_DIST = 0.03  # a held part's surface stays within 3 cm of the fingertip midpoint
+
+    def apply(self, token: str, arm: str) -> dict:
+        if token == "HOME":
+            q0 = self.q_cmd.clone()
+            qh = self.robot.data.default_joint_pos[0]
+            for k in range(1, 41):
+                a = k / 40
+                for side in ("left", "right"):
+                    aj = self.ids[side]["arm"]
+                    self.q_cmd[aj] = (1 - a) * q0[aj] + a * qh[aj]
+                self._quiet_step(1)
+            self._quiet_step(10)
+            for side in ("left", "right"):
+                self.yaw[side] = 0.0
+                self.target[side] = self._tip(side).clone()
+            self._dirty = True
+            return {"ok": True, "msg": "both arms homed"}
+        if token in ("ROTATE_CW", "ROTATE_CCW"):
+            if self.orient != "hold":
+                return {"ok": False, "msg": "rotation needs orient=hold"}
+            self.yaw[arm] += math.radians(YAW_STEP_DEG) * (-1 if token == "ROTATE_CW" else 1)
+            self._ik_to(arm, self.target[arm])
+            self._dirty = True
+            return {"ok": True, "msg": f"{arm} gripper rotated"}
+        if token == "GRASP":
+            if self.closed[arm]:
+                return {"ok": True, "msg": "gripper already closed"}
+            self._set_grip(arm, True)
+            g = self.ids[arm]["grip"]
+            q = self.robot.data.joint_pos[0]
+            fully = abs(float(q[g[0]])) > 0.036 and abs(float(q[g[1]])) > 0.036
+            part, d = self._nearest_part(arm)
+            edge_only = False
+            if part is not None and self.parts_mode == "cubes":
+                # like a contact sensor: a cube pinched off-centre (only an edge or corner) slips out
+                # on lifting, so report it and reopen instead of claiming a grasp
+                ax = self._closing_axis(arm)[:2]
+                dxy = (self._center(part) - self._tip(arm))[:2]
+                edge_only = float(torch.linalg.norm(dxy - (dxy @ ax) * ax)) > 0.015
+            if edge_only and not fully:
+                self._set_grip(arm, False)
+                self._dirty = True
+                return {"ok": True, "msg": "grasp caught only an edge (part not between the fingers); gripper reopened"}
+            if fully or part is None or d > self.HOLD_DIST:
+                self._set_grip(arm, False)
+                self._dirty = True
+                return {"ok": True, "msg": "grasp caught nothing; gripper reopened"}
+            self.closed[arm], self.holding[arm] = True, True
+            self._dirty = True
+            return {"ok": True, "msg": "grasped a part"}
+        if token == "RELEASE":
+            if not self.closed[arm]:
+                return {"ok": True, "msg": "gripper already open"}
+            self._set_grip(arm, False, steps=80)
+            self.closed[arm], self.holding[arm] = False, False
+            self._dirty = True
+            return {"ok": True, "msg": "gripper opened"}
+        dirs = {"MV_FWD": "w", "MV_BACK": "s", "MV_LEFT": "a", "MV_RIGHT": "d"}
+        delta = torch.zeros(3, device=self.dev)
+        if token in dirs:
+            dx, dy = self.key_dirs[dirs[token]]
+            delta[0], delta[1] = dx * STEP_M, dy * STEP_M
+        elif token == "MV_UP":
+            delta[2] = STEP_M
+        elif token == "MV_DOWN":
+            delta[2] = -STEP_M
+        else:
+            return {"ok": False, "msg": f"unsupported token {token}"}
+        tgt = self.target[arm] + delta
+        if float(tgt[2]) < self.floor_z - 1e-6:
+            if float(self._tip(arm)[2]) <= self.floor_z + 0.012:
+                return {"ok": False, "msg": "blocked: gripper is already at the table"}
+            tgt[2] = self.floor_z
+        if float(tgt[2]) > self.table_z + 0.40:
+            return {"ok": False, "msg": "blocked: gripper is at its highest point"}
+        err = self._ik_to(arm, tgt)
+        if err > 0.012:
+            self.target[arm] = self._tip(arm).clone()
+            self._dirty = True
+            return {"ok": False, "msg": f"blocked: could not reach (off by {err * 100:.1f} cm)"}
+        self.target[arm] = tgt
+        if self.closed[arm]:
+            part, d = self._nearest_part(arm)
+            self.holding[arm] = part is not None and d < self.HOLD_DIST + 0.01
+        self._dirty = True
+        return {"ok": True, "msg": f"{arm} gripper at height {(float(self._tip(arm)[2]) - self.table_z) * 100:.0f} cm"}
+
+    # -- observation -------------------------------------------------------------------
+    def progress(self) -> dict:
+        where = {n: self._in_box(n) for n in self.parts}
+        ok = all(where[n] == "blue" for n in self.good) and all(where[n] == "red" for n in self.bad)
+        return {
+            "in_blue_box": sum(1 for v in where.values() if v == "blue"),
+            "in_red_box": sum(1 for v in where.values() if v == "red"),
+            "total": len(self.parts), "success": ok,
+        }
+
+    def arm_status(self) -> dict:
+        out = {}
+        for a in ("left", "right"):
+            t = self._tip(a)
+            out[a] = {
+                "ee": [round(float(v), 4) for v in t],
+                "z_cm": round((float(t[2]) - self.table_z) * 100, 1),
+                "gripper": "CLOSED" if self.closed[a] else "OPEN",
+                "holding": bool(self.holding[a]),
+            }
+        return out
+
+    def observe(self) -> dict:
+        if self._dirty or self._last_obs is None:  # render once per key batch, not per key
+            self._render()
+            self._dirty = False
+        pol = self._last_obs["policy"]
+        tips = torch.stack([self._tip("left"), self._tip("right")])
+        ground = tips.clone()
+        ground[:, 2] = self.table_z + 0.012  # the table point straight below the fingertips
+        uv = self._project(torch.cat([tips, ground]))
+        arms = self.arm_status()
+
+        def _pt(p):
+            return [None, None] if np.isnan(p).any() else [float(p[0]), float(p[1])]
+
+        markers = [
+            {"arm": a, "uv": _pt(uv[k]), "ground_uv": _pt(uv[k + 2]), "z_cm": arms[a]["z_cm"], "closed": self.closed[a]}
+            for k, a in enumerate(("left", "right"))
+        ]
+        return {
+            "top": _u8(pol["top"]),
+            "wrist": {"left": _u8(pol["left_wrist"]), "right": _u8(pol["right_wrist"])},
+            "markers": markers, "arms": arms, "progress": self.progress(),
+        }
+
+    def privileged(self) -> dict:
+        bases = {a: (self.robot.data.body_link_pos_w[0, self.ids[a]["base"]] - self.origin)[:2].tolist() for a in ("left", "right")}
+        boxes = {c: {"center": self._box_center(c)[:2].tolist(), "half": [float(self.xr[1]), float(self.yr[1])]} for c in BOX_OF}
+        held = {}
+        for a in ("left", "right"):
+            if self.holding[a]:
+                part, d = self._nearest_part(a)
+                if part is not None and d < self.HOLD_DIST + 0.01:
+                    held[part] = a
+        parts = []
+        for k, n in enumerate(self.parts):
+            c = self._center(n)
+            grasp = {}
+            for a in ("left", "right"):
+                xy, z = self._rim_grasp(a, n)
+                grasp[a] = {"xy": xy, "z": z}
+            parts.append({
+                "id": k, "name": n, "kind": self.kind[n], "xy": [round(float(c[0]), 4), round(float(c[1]), 4)],
+                "z": round(float(c[2]), 4), "grasp_z": round(self.grasp_z, 4), "grasp": grasp,
+                "held_by": held.get(n), "in_box": self._in_box(n),
+            })
+        box_arm = {}
+        for c, b in boxes.items():
+            dl = math.dist(bases["left"], b["center"])
+            dr = math.dist(bases["right"], b["center"])
+            box_arm[c] = "left" if dl <= dr else "right"
+        return {
+            "step_m": STEP_M, "grasp_z": self.grasp_z, "carry_z": self.carry_z, "table_z": self.table_z,
+            "key_world_dirs": self.key_dirs, "bases": bases, "boxes": boxes, "box_arm": box_arm,
+            "target_box": {"clean": "blue", "dirty": "red"}, "parts": parts,
+            "home_tip": {a: [round(float(v), 4) for v in self.home_tip[a]] for a in ("left", "right")},
+        }
+
+    def close(self) -> None:
+        try:
+            self.env.close()
+        except Exception:
+            pass
