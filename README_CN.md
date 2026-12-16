@@ -5,6 +5,9 @@
 [English](README.md) · [简体中文](README_CN.md)
 
 [![CI](https://github.com/phy17/RoboSky/actions/workflows/ci.yml/badge.svg)](https://github.com/phy17/RoboSky/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
 [![gpt-6.1-terra 只看工位屏幕，在 Isaac Lab 里用 X-Trainer 两只机械臂拼出 Hi](demo/isaac_Hi_ball_gpt61terra_preview.webp)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4)
 
