@@ -343,6 +343,10 @@ this probe belong to a paper in preparation; their scripts are not in this repos
 - [Harness VLA](https://github.com/RLinf/RPent) for steering frozen VLAs as retryable primitives.
 - The X-Trainer Isaac Lab tasks come from leisaac / X-Trainer.
 
+## Affiliation
+
+Developed at the **Institute of Embodied Intelligence, Anhui University** (安徽大学具身智能研究院).
+
 ## License
 
 [MIT](LICENSE)
