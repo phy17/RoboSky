@@ -1,6 +1,7 @@
 """RoboSky cell server: the robot's screen and keyboard, over HTTP.
 
-* ``CellRuntime`` owns the backend (sorting sim or Isaac Lab X-Trainer). All backend calls
+* ``CellRuntime`` owns the backend (sorting sim, Isaac Lab X-Trainer, or any robot behind an
+  RBP/1 bridge, see bridge.py). All backend calls
   run on ONE thread - the thread that calls ``run_forever()`` - because Isaac Sim must be
   driven from the thread that created it. HTTP handlers only enqueue commands and wait.
 * ``serve()`` exposes the screen and the keyboard:
@@ -61,7 +62,9 @@ class CellRuntime:
         self.task = task or getattr(backend, "task", "")
         self.human_override_s = human_override_s
         self.jpeg_quality = jpeg_quality
-        self.active_arm = "left"
+        # one or two arms; keys 1 / 2 select arm_names[0] / [1] (a bridge may name them freely)
+        self.arm_names = tuple(getattr(backend, "arm_names", ("left", "right")))[:2] or ("left",)
+        self.active_arm = self.arm_names[0]
         self.step = 0
         self.version = 0
         self.estopped = False
@@ -70,6 +73,8 @@ class CellRuntime:
         self.episode_started = time.time()
         self.pointer = callable(getattr(backend, "goto", None))
         self.legend = POINTER_LEGEND if self.pointer else LEGEND
+        if len(self.arm_names) == 1:  # one-arm robot: no arm selection, HOME moves that arm
+            self.legend = self.legend.replace("1/2 select L/R arm   ", "").replace("move BOTH arms", "move the arm")
         # set from the HTTP thread the moment E-STOP is pressed, checked between the keys of
         # a running batch (the runtime thread is busy with that batch, so a queued command
         # alone would only take effect after it)
@@ -219,12 +224,12 @@ class CellRuntime:
                 return label, {"ok": False, "msg": "this cell has no pointer; use w/a/s/d"}
             return label, self.backend.goto(self.active_arm, *target)
         token = KEY_TABLE[k][0]
-        if token == "SELECT_LEFT":
-            self.active_arm = "left"
-            return token, {"ok": True, "msg": "LEFT arm active"}
-        if token == "SELECT_RIGHT":
-            self.active_arm = "right"
-            return token, {"ok": True, "msg": "RIGHT arm active"}
+        if token in ("SELECT_LEFT", "SELECT_RIGHT"):
+            i = 0 if token == "SELECT_LEFT" else 1
+            if i >= len(self.arm_names):
+                return token, {"ok": False, "msg": f"this robot has one arm ({self.arm_names[0]})"}
+            self.active_arm = self.arm_names[i]
+            return token, {"ok": True, "msg": f"{self.active_arm.upper()} arm active"}
         return token, self.backend.apply(token, self.active_arm)
 
     def _do_keys(self, keys: list[str], source: str) -> dict:
@@ -279,7 +284,7 @@ class CellRuntime:
 
     def _do_reset(self, seed) -> dict:
         self.backend.reset(seed)
-        self.active_arm, self.step, self.estopped = "left", 0, False
+        self.active_arm, self.step, self.estopped = self.arm_names[0], 0, False
         self.human_until = 0.0
         self.episode_started = time.time()
         self.last_result = {"ok": True, "text": f"episode reset (seed {seed})"}

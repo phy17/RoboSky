@@ -30,6 +30,18 @@ SCREEN_W, SCREEN_H = 1280, 720
 TOP_BOX = (0, 36, 800, 636)
 WRIST_BOX = (800, 36, 1280, 396)
 ARM_COLORS = {"left": (64, 156, 255), "right": (255, 140, 60)}
+_ARM_PALETTE = ((64, 156, 255), (255, 140, 60))  # arms named otherwise (RBP/1 bridges): by position
+
+
+def _arm_color(name, names=("left", "right")):
+    if name in ARM_COLORS:
+        return ARM_COLORS[name]
+    names = list(names)
+    return _ARM_PALETTE[names.index(name) % 2] if name in names else (255, 255, 255)
+
+
+def _arm_tag(name):
+    return {"left": "L", "right": "R"}.get(name, str(name)[:1].upper())
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -216,6 +228,7 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
             od.line([cx, cy - 5, cx, cy + 5], fill=(30, 30, 34, 255), width=2)
         im.paste(Image.alpha_composite(im.convert("RGBA"), over).convert("RGB"))
         d = _Scaled(ImageDraw.Draw(im), s)
+    arm_names = list(obs.get("arms") or {})[:2] or ["left", "right"]
     dots = {}  # arm -> its dot in goto units
     for m in obs.get("markers", []):
         p = m.get("ground_uv") if m.get("ground_uv") and m["ground_uv"][0] is not None else m["uv"]
@@ -228,7 +241,7 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
         cx, cy = x0 + u * sx, y0 + v * sy
         if not (x0 - 40 <= cx <= x1 + 40 and y0 - 40 <= cy <= y1 + 40):
             continue
-        col = ARM_COLORS.get(m["arm"], (255, 255, 255))
+        col = _arm_color(m["arm"], arm_names)
         active = m["arm"] == active_arm
         g = m.get("ground_uv")
         if g and g[0] is not None and math.hypot(g[0] - u, g[1] - v) > 3:
@@ -238,14 +251,14 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
                 a0, a1 = k / n, min(1.0, (k + 1) / n)
                 d.line([cx + (gx - cx) * a0, cy + (gy - cy) * a0, cx + (gx - cx) * a1, cy + (gy - cy) * a1], fill=col, width=2)
             d.ellipse([gx - 6, gy - 6, gx + 6, gy + 6], fill=col, outline=(10, 10, 12), width=2)
-            d.text((gx + 8, gy - 2), "L" if m["arm"] == "left" else "R", font=font(13, bold=True), fill=col,
+            d.text((gx + 8, gy - 2), _arm_tag(m["arm"]), font=font(13, bold=True), fill=col,
                    stroke_width=2, stroke_fill=(10, 10, 12))
         r = 9 + 0.55 * max(0.0, float(m.get("z_cm", 0.0)))
         w = 4 if active else 2
         d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=col, width=w)
         d.line([cx - 7, cy, cx + 7, cy], fill=col, width=2)
         d.line([cx, cy - 7, cx, cy + 7], fill=col, width=2)
-        tag = ("L" if m["arm"] == "left" else "R") + f" {m.get('z_cm', 0):.0f}cm"
+        tag = _arm_tag(m["arm"]) + f" {m.get('z_cm', 0):.0f}cm"
         d.text((cx + r + 4, cy - r - 2), tag, font=font(15, bold=True), fill=col, stroke_width=2, stroke_fill=(10, 10, 12))
     title = "TOP CAMERA   w = image up   s = down   a = left   d = right"
     if rulers:
@@ -257,7 +270,7 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
     wrist = obs.get("wrist", {}).get(active_arm)
     if wrist is not None:
         im.paste(_fit(wrist, round((wx1 - wx0) * s), round((wy1 - wy0) * s)), _box((wx0, wy0), s))
-    col = ARM_COLORS.get(active_arm, (255, 255, 255))
+    col = _arm_color(active_arm, arm_names)
     d.rectangle([wx0, wy0, wx1 - 1, wy1 - 1], outline=col, width=3)
     d.text((wx0 + 10, wy0 + 6), f"WRIST CAMERA - {active_arm.upper()} arm (active)", font=font(14, bold=True),
            fill=col, stroke_width=2, stroke_fill=(0, 0, 0))
@@ -268,17 +281,22 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
     cy = wy1 + 10
     _chip(d, 806, cy, "Active arm", active_arm.upper(), col)
     _chip(d, 1042, cy, "Steps", str(step))
-    for i, name in enumerate(("left", "right")):
+    for i, name in enumerate(arm_names):
         a = arms.get(name, {})
         yy = cy + 38 + i * 38
         held = " + PART" if a.get("holding") else ""
-        _chip(d, 806, yy, f"{name.upper()} grip", f"{a.get('gripper', '?')}{held}", ARM_COLORS[name])
+        acol = _arm_color(name, arm_names)
+        _chip(d, 806, yy, f"{name.upper()} grip", f"{a.get('gripper', '?')}{held}", acol)
         if rulers and name in dots:
-            _chip(d, 1042, yy, f"{name.upper()} at", f"{a.get('z_cm', 0):.0f}cm  {dots[name][0]},{dots[name][1]}", ARM_COLORS[name])
+            _chip(d, 1042, yy, f"{name.upper()} at", f"{a.get('z_cm', 0):.0f}cm  {dots[name][0]},{dots[name][1]}", acol)
         else:
-            _chip(d, 1042, yy, f"{name.upper()} height", f"{a.get('z_cm', 0):.0f} cm", ARM_COLORS[name])
+            _chip(d, 1042, yy, f"{name.upper()} height", f"{a.get('z_cm', 0):.0f} cm", acol)
     yy = cy + 38 * 3
-    if "cells_filled" in prog:
+    if prog.get("chips"):  # a bridge's own progress readouts: [[label, value], ...] (up to 2)
+        chips = [c for c in prog["chips"] if isinstance(c, (list, tuple)) and len(c) == 2][:2]
+        for k, (label, value) in enumerate(chips):
+            _chip(d, 806 + 236 * k, yy, str(label)[:22], str(value)[:14], (255, 190, 90), width=464 if len(chips) == 1 else 228)
+    elif "cells_filled" in prog:
         _chip(d, 806, yy, "Hi spots filled", f"{prog['cells_filled']} / {prog.get('cells_total', 0)}", (255, 160, 70), width=464)
     else:
         _chip(d, 806, yy, "In BLUE box", f"{prog.get('in_blue_box', 0)}", (120, 170, 255))

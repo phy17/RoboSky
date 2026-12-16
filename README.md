@@ -184,6 +184,7 @@ node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 3 --no
 | Zero-GPU Task 1 sorting sim (3 clean + 3 dirty parts, blue and red box, two arms) | working; **6/6** with `gpt-6.1-terra` and 5/5 seeds with oracle |
 | Screen agent: HTTP screen (default) and its own Chrome screen via DevTools (no npm deps) | working, tested end to end with oracle and live `gpt-6.1-terra` |
 | Model providers: OpenAI, DashScope (Qwen), OpenRouter, Gemini, OpenAI-compatible local server | tested live with OpenAI (`gpt-6.1-terra` & `gpt-realtime-2.1`) and unit-tested with mocks |
+| Bridge protocol RBP/1 (`docs/PROTOCOL.md`, `scripts/run_bridge.py`, `scripts/check_bridge.py`) | working with the sorting sim (the oracle through the bridge takes the same 6 turns as in-process); the Isaac X-Trainer bridge mode is not yet run live |
 | Isaac Lab X-Trainer cell (`backend/xtrainer_cell_server.py`) | working on 2-cube sort (v0.3: 6/7 live episodes 2/2, CPU physics + single-GPU render); the 6 Nova bowl parts **do not work yet** (oracle 0/6: rim grasps miss, parts tip over; most resets throw a part off the table) |
 | Real-time audio/video streaming (`scripts/bench_realtime.js`) | benchmarked on `gpt-realtime-2.1`; full streaming session on roadmap |
 | Support-aware retry middleware (`src/stream-session.js`, `python/robosky/probe.py`) | unit-tested here; full X-Trainer & LIBERO evaluations in paper in preparation |
@@ -220,6 +221,31 @@ node scripts/screen_agent.js --provider local --api-url http://127.0.0.1:8000/v1
 Each run writes `runs/<time>_<policy>/trace.jsonl` (per turn: capture, model and press latency,
 keys, the model's one-line reasoning, the cell's result) and `summary.json`; `--save-frames` also
 keeps every screenshot the model saw.
+
+## Connect any robot: the bridge protocol (RBP/1)
+
+The cell is the same for every robot: screen, rulers, keys, `goto`, batches that stop on a surprise, E-STOP,
+human takeover, recording. Only the robot part differs, so it sits behind a small HTTP protocol,
+the **RoboSky Bridge Protocol** ([docs/PROTOCOL.md](docs/PROTOCOL.md), [中文](docs/PROTOCOL_CN.md)). A robot
+that serves six JSON endpoints can be driven by every agent here, with no change to the agent or the cell:
+
+```
+agent --(screen + keys)--> cell --(RBP/1: info, observe, act, goto, reset, hold)--> bridge --> your sim / robot
+```
+
+```bash
+python3 scripts/run_bridge.py --port 8790                   # the zero-GPU sorting sim as a bridge (reference)
+python3 scripts/check_bridge.py http://127.0.0.1:8790       # conformance check (PASS / WARN / FAIL)
+python3 scripts/run_cell.py --bridge http://127.0.0.1:8790  # the cell; then run any agent against it
+```
+
+- **Bridges so far**: the zero-GPU sorting sim (`scripts/run_bridge.py`) and Isaac Lab X-Trainer
+  (`backend/xtrainer_cell_server.py --bridge`). [docs/PROTOCOL.md](docs/PROTOCOL.md) has a skeleton to start a new robot from.
+- **Freely named arms**: a bridge can have one or two arms, with any names. Keys `1`/`2` select the
+  first/second arm, and a one-arm robot refuses `2`.
+- **Its own progress readouts** (`progress.chips`) appear on the screen.
+- **No extra turns**: with the bridge in a separate process, the pointer oracle sorts the 6 parts of seed 5 in
+  the same 6 turns as in-process (a test). A bridge call takes about 0.5 ms locally.
 
 ## The cell
 
@@ -284,12 +310,13 @@ ssh -L 8780:127.0.0.1:8780 <gpu-host>                # then open http://127.0.0.
 ## Repository layout
 
 ```text
-python/robosky/cell/      keys.py, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py
+python/robosky/cell/      keys.py, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py, bridge.py (RBP/1)
 python/robosky/           probe.py, rgb_perception.py, sweep_planner.py (support-aware retry tools)
 src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
                           stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
 backend/                  xtrainer_cell_server.py (Isaac Lab), mock_robot_server.py (2x2 retry mock)
-scripts/                  run_cell.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+scripts/                  run_cell.py, run_bridge.py, check_bridge.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+docs/                     PROTOCOL.md, PROTOCOL_CN.md (RoboSky Bridge Protocol)
 demo/                     recorded Isaac Lab & zero-GPU sorting videos + animated README previews
 prompts/                  opensky_cell_operator.md (drive the cell with the Opensky desktop app)
 python/tests/, test/      Python and Node tests

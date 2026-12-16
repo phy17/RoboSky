@@ -151,6 +151,7 @@ node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 3 --no
 | 零 GPU 的 Task 1 分拣模拟器（3 个干净件 + 3 个脏件，蓝盒/红盒，双臂） | 可用；`gpt-6.1-terra` **6/6 全成功**，标准答案策略 5/5 种子全成功 |
 | 屏幕智能体：HTTP 屏幕（默认），或通过 DevTools 控制自己的 Chrome 屏幕（无 npm 依赖） | 可用，已用标准答案策略和真实 `gpt-6.1-terra` 端到端验证 |
 | 模型接入：OpenAI、阿里云百炼（千问）、OpenRouter、Gemini、本地 OpenAI 兼容服务 | 已实测 OpenAI（`gpt-6.1-terra` 与 `gpt-realtime-2.1`），其余通过模拟单测 |
+| 桥接协议 RBP/1（`docs/PROTOCOL_CN.md`、`scripts/run_bridge.py`、`scripts/check_bridge.py`） | 分拣模拟器上可用（oracle 隔着协议和进程内一样 6 轮完成）；Isaac X-Trainer 的桥接模式还没有实机跑过 |
 | Isaac Lab X-Trainer cell（`backend/xtrainer_cell_server.py`） | 2 方块分拣可用（v0.3：7 个真实回合里 6 个 2/2，CPU 物理 + 单卡渲染）；6 个 Nova 碗状零件**还不能用**（标准答案策略 0/6：抓碗沿抓空、零件被碰倒；多数重置会把零件弹出桌面） |
 | 实时音视频流（`scripts/bench_realtime.js`） | 已完成 `gpt-realtime-2.1` 实测评估；完整流式闭环在路线图中 |
 | 支撑感知重试中间件（`src/stream-session.js`、`python/robosky/probe.py`） | 代码与单测在本仓库；完整 X-Trainer 与 LIBERO 实验属于在写论文 |
@@ -185,6 +186,29 @@ node scripts/screen_agent.js --provider local --api-url http://127.0.0.1:8000/v1
 ```
 
 每次运行都会写出 `runs/<时间>_<策略>/trace.jsonl`（每轮的截屏、模型、按键耗时，按下的键，模型的一句话理由，cell 的执行结果）和 `summary.json`；加 `--save-frames` 还会保存模型看到的每一帧。
+
+## 接入任意机器人：桥接协议（RBP/1）
+
+cell 对所有机器人都一样：屏幕、标尺、按键、`goto`、遇到意外就停的按键批次、急停、人工接管、录像。
+不同的只有机器人本身，所以把这部分放到一个很小的 HTTP 协议后面，叫 **RoboSky 桥接协议**
+（[docs/PROTOCOL_CN.md](docs/PROTOCOL_CN.md)，[English](docs/PROTOCOL.md)）。一个机器人只要提供 6 个 JSON 接口，
+这里所有的智能体都能操作它，智能体和 cell 一行都不用改：
+
+```
+智能体 --(屏幕 + 按键)--> cell --(RBP/1: info, observe, act, goto, reset, hold)--> 桥接端 --> 你的仿真器 / 真机
+```
+
+```bash
+python3 scripts/run_bridge.py --port 8790                   # 零 GPU 分拣模拟器作为桥接端（参考实现）
+python3 scripts/check_bridge.py http://127.0.0.1:8790       # 合规检查（PASS / WARN / FAIL）
+python3 scripts/run_cell.py --bridge http://127.0.0.1:8790  # cell；然后让任意智能体连上来
+```
+
+- **已有的桥接端**：零 GPU 分拣模拟器（`scripts/run_bridge.py`）和 Isaac Lab X-Trainer（`backend/xtrainer_cell_server.py --bridge`）。
+  [docs/PROTOCOL_CN.md](docs/PROTOCOL_CN.md) 里有接新机器人用的代码骨架。
+- **手臂可以随意命名**：桥接端可以有 1 条或 2 条手臂，名字随意。按键 `1`/`2` 选第一条/第二条，单臂机器人会拒绝 `2`。
+- **自定义进度**：机器人自己的进度显示（`progress.chips`）会画在屏幕上。
+- **不增加轮数**：桥接端在另一个进程里时，指点 oracle 在 seed 5 上分拣 6 个零件，用的轮数和进程内一样，都是 6 轮（有测试）。本机一次协议调用约 0.5 ms。
 
 ## Cell 说明
 
@@ -224,12 +248,13 @@ ssh -L 8780:127.0.0.1:8780 <gpu-host>                # 然后在本机打开 htt
 ## 代码结构
 
 ```text
-python/robosky/cell/      keys.py, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py
+python/robosky/cell/      keys.py, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py, bridge.py（RBP/1）
 python/robosky/           probe.py, rgb_perception.py, sweep_planner.py（支撑感知重试工具）
 src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
                           stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
 backend/                  xtrainer_cell_server.py（Isaac Lab），mock_robot_server.py（2x2 重试模拟）
-scripts/                  run_cell.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+scripts/                  run_cell.py, run_bridge.py, check_bridge.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+docs/                     PROTOCOL.md, PROTOCOL_CN.md（RoboSky 桥接协议）
 demo/                     实录 Isaac Lab 与零 GPU 模拟器演示视频及 README 动态预览 GIF
 prompts/                  opensky_cell_operator.md（用 Opensky 桌面应用操作 cell）
 python/tests/, test/      Python 和 Node 测试

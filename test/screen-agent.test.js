@@ -312,3 +312,40 @@ test("oracle sorts all parts in the zero-GPU sim through HTTP keys", { timeout: 
     proc.kill();
   }
 });
+
+// RBP/1: the same oracle, the same seed, but the robot sits behind a bridge (its own process)
+function startAndReadUrl(args, pattern) {
+  const proc = spawn("python3", args, { stdio: ["ignore", "pipe", "ignore"] });
+  const url = new Promise((resolve, reject) => {
+    let buf = "";
+    const timer = setTimeout(() => reject(new Error(`${args[0]} did not start`)), 15000);
+    proc.stdout.on("data", (d) => {
+      buf += d.toString();
+      const m = pattern.exec(buf);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    });
+  });
+  return { proc, url };
+}
+
+test("pointer oracle sorts all six parts through the bridge protocol, same turns as in-process", { timeout: 60000 }, async () => {
+  const bridge = startAndReadUrl([path.join(ROOT, "scripts/run_bridge.py"), "--port", "0", "--seed", "5"], /(http:\/\/[\d.]+:\d+)\/rbp\/info/);
+  let cell;
+  try {
+    const bridgeUrl = await bridge.url;
+    cell = startAndReadUrl([path.join(ROOT, "scripts/run_cell.py"), "--bridge", bridgeUrl, "--port", "0"], /on (http:\/\/[\d.]+:\d+)/);
+    const screen = new HttpScreen({ cellUrl: await cell.url });
+    await screen.open();
+    assert.equal(screen.pointer, true);
+    const agent = new ScreenAgent({ screen, policy: new OraclePolicy({ client: screen, pointer: true }), task: "sort", maxTurns: 20 });
+    const s = await agent.run();
+    assert.equal(s.status, "success");
+    assert.equal(s.turns, 6);
+  } finally {
+    bridge.proc.kill();
+    if (cell) cell.proc.kill();
+  }
+});

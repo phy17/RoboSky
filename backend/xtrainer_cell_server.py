@@ -31,6 +31,9 @@ parser.add_argument("--hi_word", choices=["Hi", "HI"], default="Hi", help="Hi: i
 parser.add_argument("--cam_scale", type=float, default=1.0, help="camera resolution multiplier (2 = 1280x960; for recordings)")
 parser.add_argument("--screen_scale", type=float, default=1.0, help="draw the cell screen this much larger (1.5 = 1920x1080)")
 parser.add_argument("--jpeg_quality", type=int, default=82, help="JPEG quality of the screen frames (and recordings)")
+parser.add_argument("--bridge", action="store_true",
+                    help="serve the robot over RBP/1 (/rbp/*) instead of a cell; run the cell anywhere with "
+                         "scripts/run_cell.py --bridge http://HOST:PORT")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 app = AppLauncher(vars(args)).app
@@ -38,6 +41,7 @@ app = AppLauncher(vars(args)).app
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "python"))
 
+from robosky.cell.bridge import BridgeServer, serve_bridge  # noqa: E402
 from robosky.cell.server import CellRuntime, serve  # noqa: E402
 from robosky.cell.xtrainer_isaac import XTrainerIsaacBackend  # noqa: E402
 
@@ -47,11 +51,17 @@ def main() -> None:
                                    arm_gain=args.arm_gain, grip_stiffness=args.grip_stiffness,
                                    parts_mode=args.parts_mode, hi_free=args.hi_free, hi_word=args.hi_word,
                                    cam_scale=args.cam_scale)
-    rt = CellRuntime(backend, trace_path=args.trace or None, record_dir=args.record_dir or None,
-                     screen_scale=args.screen_scale, jpeg_quality=args.jpeg_quality)
-    httpd = serve(rt, args.host, args.port)
-    host, port = httpd.server_address[:2]
-    print(f"[robosky-cell] xtrainer task1 on http://{host}:{port}  (agent screen: /agent, viewer: /view)", flush=True)
+    if args.bridge:  # the robot only (RBP/1); screen, keys and safety run in a cell elsewhere
+        rt = BridgeServer(backend, jpeg_quality=args.jpeg_quality)
+        httpd = serve_bridge(rt, args.host, args.port)
+        host, port = httpd.server_address[:2]
+        print(f"[robosky-bridge] xtrainer task1 (RBP/1) on http://{host}:{port}/rbp/info", flush=True)
+    else:
+        rt = CellRuntime(backend, trace_path=args.trace or None, record_dir=args.record_dir or None,
+                         screen_scale=args.screen_scale, jpeg_quality=args.jpeg_quality)
+        httpd = serve(rt, args.host, args.port)
+        host, port = httpd.server_address[:2]
+        print(f"[robosky-cell] xtrainer task1 on http://{host}:{port}  (agent screen: /agent, viewer: /view)", flush=True)
     print(f"[robosky-cell] key directions: {backend.key_dirs}  table_z={backend.table_z:.3f}  carry_z={backend.carry_z:.3f}", flush=True)
     for n in backend.parts:
         hs = backend.half_size.get(n)
