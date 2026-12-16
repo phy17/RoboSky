@@ -340,7 +340,7 @@ this probe belong to a paper in preparation; their scripts are not in this repos
   RoboSky is not affiliated with OpenAI; Skydive is OpenAI's product and only the inspiration here.
 - [Show-Harness](https://github.com/showlab/Show-Harness) (Apache-2.0) for semantic action units and the idea
   of driving a robot through a key-operated interface (GUMI). RoboSky reimplements these ideas; it copies no code.
-- [Harness VLA](https://github.com/RLinf/RPent) for steering frozen VLAs as retryable primitives.
+- [Harness VLA](https://github.com/RLinf/RPent) for steering frozen VLAs as retryable primitives.123
 - The X-Trainer Isaac Lab tasks come from leisaac / X-Trainer.
 
 ## License
