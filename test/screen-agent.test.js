@@ -109,6 +109,62 @@ test("JS key table matches the Python cell's table", () => {
   assert.deepEqual(js, py);
 });
 
+test("action calls parse identically in Python and JS (canonical forms and refusals)", () => {
+  const inputs = [
+    "1 goto(412, 233) f*3 PICK(412,233) move(0,3.25,-4) rotate(-30) look(Front) g",
+    "pick_place(10,20,30,40) place(5,6,12) stack(1,2,3,4,5.55)",
+    "goto(10,20,12.5) click(3 4) rotate(0,-15.04,0.05) grip(0) grip(7.5)",
+    "push(3) pull(2.5) wait(1) zoom(999,0) turn(5,5,-360) wipe(1,2,3,4) push_to(1,2,3,4) handover()",
+    "pour(500,500,-120) insert(400,400,6) press(1,1) pull_open(300,300,12,-20,0)",
+    "move(0.04,-0.05,0.15)",
+    "pick(1)", "fly(1,2)", "move(0,0,99)", "goto(1200,3)", "look(..)", "pick(a,b)", "handover(1)", "stack(1,2,3,4)",
+    "rotate()", "zoom(1,2,3)", "w*3 pick(1,2", "place(1,2,41)", "move(1;2;3)", "goto(1,2,)",
+  ];
+  const script = [
+    "import json,sys",
+    "sys.path.insert(0,'python')",
+    "from robosky.cell.keys import parse_key_sequence",
+    "out=[]",
+    "for s in json.load(sys.stdin):",
+    "    try: out.append(parse_key_sequence(s))",
+    "    except Exception: out.append('ERROR')",
+    "print(json.dumps(out))",
+  ].join("\n");
+  const py = JSON.parse(execFileSync("python3", ["-c", script], { cwd: ROOT, input: JSON.stringify(inputs) }).toString());
+  const js = inputs.map((s) => {
+    try {
+      return parseKeySequence(s);
+    } catch {
+      return "ERROR";
+    }
+  });
+  assert.deepEqual(js, py);
+  assert.ok(js.filter((r) => r === "ERROR").length >= 12);
+});
+
+test("the action menu reaches the prompt; --actions keys keeps the key-only prompt", () => {
+  const { systemPrompt } = require("../src/screen-agent");
+  const { pickActions } = require("../scripts/screen_agent");
+  const menu = [
+    { name: "move", syntax: "move(dx,dy,dz)", level: "motion", description: "move it" },
+    { name: "zoom", syntax: "zoom(x,y)", level: "view", description: "look closer" },
+    { name: "pick", syntax: "pick(x,y)", level: "skill", description: "pick it up" },
+    { name: "place", syntax: "place(x,y[,h])", level: "skill", description: "put it down" },
+  ];
+  const base = systemPrompt("Sort.", { pointer: true, keysFirst: true });
+  assert.equal(systemPrompt("Sort.", { pointer: true, keysFirst: true, actions: pickActions("keys", menu) }), base);
+  const full = systemPrompt("Sort.", { pointer: true, keysFirst: true, actions: pickActions("all", menu) });
+  assert.match(full, /MORE ACTIONS/);
+  assert.match(full, /pick\(x,y\) +pick it up/);
+  assert.match(full, /"pick\(612,548\) place\(868,452,10\)"/);
+  const motion = systemPrompt("Sort.", { pointer: false, actions: pickActions("motion", menu) });
+  assert.match(motion, /move\(dx,dy,dz\) +move it/);
+  assert.doesNotMatch(motion, /pick it up/);
+  const howto = systemPrompt("Build Hi.", { pointer: true, howto: "Fill the spots.", howtoExamples: [["x", "w"]], actions: menu });
+  assert.match(howto, /MORE ACTIONS/);
+  assert.throws(() => pickActions("lots", menu));
+});
+
 test("extractJson tolerates fences and chatter", () => {
   assert.deepEqual(extractJson('```json\n{"keys":"w","done":false}\n```'), { keys: "w", done: false });
   assert.deepEqual(extractJson('Sure! {"say":"a {b} c","keys":"g"} ok'), { say: "a {b} c", keys: "g" });
@@ -189,6 +245,29 @@ test("a done claim is verified against the cell", async () => {
   const policy = { name: "liar", decide: async () => ({ json: { keys: "", done: true }, ms: 1 }) };
   const s = await new ScreenAgent({ screen, policy, task: "t", maxTurns: 10 }).run();
   assert.equal(s.status, "false_done");
+});
+
+test("self-judged runs: the model's done ends the run, the cell's success neither stops it nor is shown", async () => {
+  const screen = fakeScreen({ successAfterKeys: 3 });
+  let turn = 0;
+  const policy = {
+    name: "judge",
+    decide: async () => (++turn < 3 ? { json: { keys: "w*3", done: false }, ms: 1 } : { json: { keys: "", done: true }, ms: 1 }),
+  };
+  const rows = [];
+  const s = await new ScreenAgent({ screen, policy, task: "t", maxTurns: 10, selfJudge: true, onEvent: (r) => rows.push(r) }).run();
+  assert.equal(s.status, "claimed_done");
+  assert.deepEqual(rows.filter((r) => "cell_progress" in r).map((r) => r.cell_progress.success), [true, true]); // logged per turn
+  assert.equal(screen.pressed, 6); // the cell's success after 3 keys did not stop it
+  assert.equal(s.cellSuccess, true); // logged for evaluation only
+
+  const howto = systemPrompt("Spell Hi.", { pointer: true, howto: "Design it yourself.", howtoExamples: [["x", "w"]], selfJudge: true });
+  const base = systemPrompt("Sort.", { pointer: true, selfJudge: true });
+  for (const p of [howto, base]) {
+    assert.doesNotMatch(p, /Task done/);
+    assert.match(p, /No chip tells you whether the task is done/);
+    assert.match(p, /Nobody\nchecks it for you/);
+  }
 });
 
 test("an operator stop drops the late model reply", async () => {

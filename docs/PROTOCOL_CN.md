@@ -87,6 +87,10 @@ br.run_forever()                              # every robot call runs on this th
   x、y 都是 0..1000，从左到右、从上到下，高度保持不变。正是这个能力让模型一次回复就完成一整次抓取或放置。
   像素到桌面的换算可以用相机内参加桌面高度，或者用深度图。
 - **调用是同步的**：`act` 和 `goto` 等动作做完、稳定之后再返回，cell 紧接着渲染下一帧。慢的机器人就等它停稳再返回，不要排队。
+- **按键以外的动作**：智能体还可以写带参数的动作、切换视角和技能，例如 `move(dx,dy,dz)`、`rotate(yaw,pitch,roll)`、
+  `pick(x,y)`、`place(x,y)`、`pour(x,y,deg)`、`turn(x,y,deg)`，并且和按键随意混用。大多数动作桥接端不用做任何事：
+  cell 会用上面的基本动作单元**拼出来**（比如 `pick` = goto + 下降 + `GRASP` + 抬起），遇到意外就停。
+  机器人自己能做得更好的动作，可以在 `info.units` 里声明（见下面的[带参数的动作](#带参数的动作可选)）。
 - **返回结果**：`act` 和 `goto` 返回 `{"ok": bool, "msg": str, "halt": bool?}`。
   - `ok: false` 表示拒绝这个按键，比如够不着、已经贴着桌面、不认识的动作单元。cell 会把 `msg` 给智能体看，并停止这一批。
   - `halt: true` 表示 `ok` 但出了意外，比如夹空了、拿着的零件滑掉了。这一批里后面预先排好的按键不再执行。
@@ -98,15 +102,47 @@ br.run_forever()                              # every robot call runs on this th
 
 | 接口 | 请求 | 返回 |
 | --- | --- | --- |
-| `GET /rbp/info` | — | `protocol`（必须是 `"robosky-bridge/1"`）、`name`、`arms`、`pointer`、`units`、`task`、`howto`、`howto_examples`、`privileged` |
-| `GET /rbp/observe` | — | `top`（顶部相机图，必填）、`wrist`（每条手臂的腕部相机图，建议）、`markers`（每条手臂：`uv` 夹爪在顶部图像中的像素位置，`ground_uv` 正下方桌面点，`z_cm` 离桌高度，`closed`）、`arms`（每条手臂：`gripper`、`holding`、`z_cm`）、`progress`（`success` 必填；可选 `chips`：最多两个 `[标签, 数值]` 显示在屏幕上）、`targets`（可选，要填的目标位置） |
-| `POST /rbp/act` | `{"unit": "MV_FWD", "arm": "arm"}` | 结果对象；不认识的单元或手臂返回 `ok: false`，而不是 HTTP 错误 |
+| `GET /rbp/info` | — | `protocol`（必须是 `"robosky-bridge/1"`）、`name`、`arms`、`pointer`、`units`、`task`、`howto`、`howto_examples`、`privileged`、`cameras`（可选：顶部和腕部之外的相机名） |
+| `GET /rbp/observe` | — | `top`（顶部相机图，必填）、`wrist`（每条手臂的腕部相机图，建议）、`markers`（每条手臂：`uv` 夹爪在顶部图像中的像素位置，`ground_uv` 正下方桌面点，`z_cm` 离桌高度，`closed`）、`arms`（每条手臂：`gripper`、`holding`、`z_cm`）、`progress`（`success` 必填；可选 `chips`：最多两个 `[标签, 数值]` 显示在屏幕上）、`targets`（可选，要填的目标位置）、`cameras`（可选：`info.cameras` 里每台相机的图） |
+| `POST /rbp/act` | `{"unit": "MV_FWD", "arm": "arm"}`；带参数的单元加 `args`，如 `{"unit": "MOVE", "arm": "arm", "args": {"dx": 0, "dy": 3, "dz": -4}}` | 结果对象；不认识的单元或手臂返回 `ok: false`，而不是 HTTP 错误 |
 | `POST /rbp/goto` | `{"arm": "arm", "x": 412, "y": 233}` | 结果对象（只在 `pointer` 为 true 时调用） |
 | `POST /rbp/reset` | `{"seed": 3}` | `{"ok": true}`；同一个种子应得到同样的初始布局 |
 | `POST /rbp/hold` | `{}` | `{"ok": true}`；急停：立刻停住并保持姿态 |
 | `GET /rbp/privileged` | — | 可选：给脚本 oracle、评分和日志用的真值，永远不会给智能体看 |
 
 完整字段示例见英文版 [PROTOCOL.md](PROTOCOL.md)。
+
+## 带参数的动作（可选）
+
+智能体的动作目录在 [`python/robosky/cell/actions.json`](../python/robosky/cell/actions.json)。cell 在 `/api/keys`
+给出当前机器人可用的动作菜单，智能体的提示词就按它生成。每个动作有三种执行方式：
+
+| 方式 | 条件 | 例子 |
+| --- | --- | --- |
+| **原生** | 机器人在 `info.units` 里列出了这个动作的单元 | LIBERO 桥接端用自带控制器一次完成 `MOVE` |
+| **拼出** | 否则由基本单元拼出 | `move(0,6,0)` = `MV_FWD` ×3；`pick(x,y)` = goto + 下降到桌面 + `GRASP` + 抬起 |
+| **不提供** | `turn`、`wipe`、`push_to`、`handover`、`wait` 必须由机器人自己实现 | 菜单里不出现 |
+
+带参数的单元（位置 `x`、`y` 和 `goto` 一样是顶部画面标尺 0..1000；距离、高度单位 cm；角度单位度；方向和按键一样按顶部画面定义）：
+
+| 单元 | `args` | 含义 |
+| --- | --- | --- |
+| `MOVE` | `dx, dy, dz` | 一次移动（右 dx、朝画面上方 dy、向上 dz） |
+| `ROTATE` | `yaw, pitch, roll` | 夹爪转动：yaw 绕竖直轴（俯视逆时针为正），pitch 前后俯仰，roll 左右侧倾 |
+| `MOVE_TOOL` | `d` | 沿手指方向前进 d（>0 推入、插入；<0 拔出） |
+| `GRIP` | `w` | 手指张开到 w cm（0 = 闭合） |
+| `WAIT` | `s` | 不动，等 s 秒（时间只在机器人那边流逝） |
+| `PICK` / `PLACE` | `x, y`（`PLACE` 可加 `h`） | 完整的抓取 / 放置 |
+| `PRESS` | `x, y` | 按下按钮或开关 |
+| `PULL_OPEN` | `x, y, h, dx, dy` | 抓住 (x, y) 处、离桌 h cm 的把手，拉动 (dx, dy) 后松开 |
+| `POUR` | `x, y, deg` | 在 (x, y) 上方把拿着的容器倾斜 deg 再扶正 |
+| `INSERT` | `x, y, d` | 对准 (x, y) 处的孔，插入 d cm |
+| `TURN` | `x, y, deg` | 抓住 (x, y) 处的旋钮或盖子，拧 deg 度 |
+| `WIPE` / `PUSH_TO` | `x1, y1, x2, y2` | 沿直线擦拭 / 把物体从一点推到另一点 |
+| `HANDOVER` | 无 | 把拿着的物体交给另一只手 |
+
+原生单元和其他单元一样返回结果对象；`halt: true`（比如 `PICK` 夹空了）会让这一批停下。
+`scripts/check_bridge.py` 会列出找到的原生单元，并检查没列出的单元会被拒绝；不会实际执行它们，因为它们可能让机器人大幅移动。
 
 ## 错误、线程与安全
 

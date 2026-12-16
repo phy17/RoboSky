@@ -3,7 +3,13 @@
  * (a test keeps the two tables and parsers identical). One key press = one action unit,
  * plus one pointer action, goto(x,y): put the active gripper's dot on point (x, y) of the
  * TOP camera (0..1000 on both rulers). A goto counts as one key in a batch.
+ * Actions beyond the keys (move(..), rotate(..), pick(x,y), place(x,y), ...) come from the
+ * shared catalog python/robosky/cell/actions.json; each counts as one key, too.
  */
+
+const CATALOG = require("../python/robosky/cell/actions.json");
+
+const ACTIONS = Object.fromEntries(CATALOG.actions.map((a) => [a.name, a]));
 
 const STEP_CM = 2;
 // a whole pick ("2 goto(x,y) f*10 g r*9") or pick + place fits in one batch; the cell
@@ -34,7 +40,10 @@ const POINTER_HELP =
 
 const TOKEN_TO_KEY = Object.fromEntries(Object.entries(KEY_TABLE).map(([k, [tok]]) => [tok, k]));
 const ITEM = /^([A-Za-z0-9_]+)(?:\*(\d+))?$/;
-const TOKENS = /\b(?:goto|click)\s*\([^)]*\)|[^\s,]+/gi;
+const TOKENS = /\b[a-z_]+\s*\([^)]*\)|[^\s,]+/gi;
+const CALL = /^\s*([A-Za-z_]+)\s*\(([\s\S]*)\)\s*$/;
+const NUM = /^-?\d+(?:\.\d+)?$/;
+const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 const POINTER = /^(?:goto|click)\s*\(\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*\)$/i;
 const CANON_GOTO = /^goto\((\d+),(\d+)\)$/;
 
@@ -51,6 +60,49 @@ function keyFor(item) {
 function gotoTarget(key) {
   const m = CANON_GOTO.exec(key);
   return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** Canonical number text, identical to actions.py fmt_num (round half up, at most 1 decimal). */
+function fmtNum(v, integer) {
+  if (integer) return String(Math.floor(v + 0.5));
+  const r = Math.floor(v * 10 + 0.5) / 10;
+  if (r === 0) return "0";
+  return r.toFixed(1).replace(/\.0$/, "");
+}
+
+/** One action call checked against the catalog -> its canonical form ("move(0,3.3,-4)"). */
+function parseCall(item) {
+  const m = CALL.exec(item);
+  if (!m) throw new Error(`cannot parse "${item.trim()}"; write an action as name(arg,arg,...)`);
+  let name = m[1].toLowerCase();
+  if (name === "click") name = "goto";
+  const spec = ACTIONS[name];
+  if (!spec) throw new Error(`unknown action "${m[1]}"; actions: ${Object.keys(ACTIONS).join(", ")}`);
+  let raw = m[2].trim() ? m[2].replace(/;/g, ",").split(",").map((a) => a.trim()) : [];
+  if (raw.length === 1 && raw[0].includes(" ")) raw = raw[0].split(/\s+/);
+  const params = spec.params;
+  const need = params.filter((p) => !p.optional).length;
+  if (raw.length < need || raw.length > params.length) {
+    const want = params.map((p) => p.name + (p.optional ? "?" : "")).join(",");
+    throw new Error(`"${item.trim()}": ${name} takes (${want})`);
+  }
+  const out = raw.map((a, i) => {
+    const p = params[i];
+    if (p.type === "name") {
+      if (!NAME.test(a)) throw new Error(`"${item.trim()}": ${p.name} must be a name like wrist`);
+      return a.toLowerCase();
+    }
+    if (!NUM.test(a)) throw new Error(`"${item.trim()}": ${p.name} must be a number`);
+    const v = Number(a);
+    if (!(v >= p.min && v <= p.max)) throw new Error(`"${item.trim()}": ${p.name} must be in ${p.min}..${p.max}`);
+    return fmtNum(v, Boolean(p.int));
+  });
+  return `${name}(${out.join(",")})`;
+}
+
+/** A two-number goto keeps its original parser and messages; any other call uses the catalog. */
+function callItem(item) {
+  return POINTER.test(item.trim()) ? pointerItem(item) : parseCall(item);
 }
 
 function pointerItem(item) {
@@ -83,7 +135,7 @@ function parseKeySequence(input, { maxKeys = MAX_KEYS_PER_BATCH, maxRepeat = MAX
   const keys = [];
   for (const item of items) {
     if (item.includes("(") || item.includes(")")) {
-      keys.push(pointerItem(item));
+      keys.push(callItem(item));
       continue;
     }
     const m = ITEM.exec(item);
@@ -103,8 +155,8 @@ function compressKeys(keys) {
   let i = 0;
   while (i < keys.length) {
     let j = i + 1;
-    if (!keys[i].toLowerCase().startsWith("goto(")) {
-      // pointer moves are never folded into "goto(..)*n"
+    if (!keys[i].includes("(")) {
+      // calls (goto, pick, ...) are never folded into "goto(..)*n"
       while (j < keys.length && keys[j] === keys[i]) j++;
     }
     const n = j - i;
@@ -112,6 +164,15 @@ function compressKeys(keys) {
     i = j;
   }
   return out.join(" ");
+}
+
+/**
+ * The action menu (rows from the cell's /api/keys "actions") as prompt text; ``only`` limits it
+ * to some levels ("motion", "view", "skill").
+ */
+function actionMenuText(menu, { only = null } = {}) {
+  const rows = (menu || []).filter((a) => !only || only.includes(a.level));
+  return rows.map((a) => `  ${a.syntax.padEnd(26)} ${a.description}`).join("\n");
 }
 
 /** Key table as prompt text. */
@@ -141,6 +202,9 @@ function netMove(keys) {
 }
 
 module.exports = {
+  ACTIONS,
+  actionMenuText,
+  parseCall,
   KEY_TABLE,
   TOKEN_TO_KEY,
   STEP_CM,

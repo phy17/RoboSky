@@ -98,6 +98,11 @@ Then run `python3 scripts/check_bridge.py http://127.0.0.1:8790`. `python/robosk
   in one reply. To map a pixel to the table, use the camera intrinsics plus the table height or depth.
 - **Calls are synchronous.** `act` and `goto` return after the motion has settled, and the cell renders the
   next frame right after. For a slow robot, settle and return; do not queue the command.
+- **Actions beyond the keys.** Agents can also write parameterised motions, view changes and skills
+  (`move(dx,dy,dz)`, `rotate(yaw,pitch,roll)`, `pick(x,y)`, `place(x,y)`, `pour(x,y,deg)`, `turn(x,y,deg)` ...),
+  and choose freely between them and the keys. A bridge needs nothing extra for most of them: the cell **builds**
+  them from the basic units above (a `pick` becomes goto + lower + `GRASP` + lift) and stops at the first surprise.
+  A robot that can do an action better itself lists its unit (see [Actions](#actions-with-arguments-optional)).
 - **Results.** `act` and `goto` return `{"ok": bool, "msg": str, "halt": bool?}`.
   - `ok: false` refuses the key. Examples: an unreachable target, at the table already, an unknown unit.
     The cell shows `msg` to the agent and stops the batch.
@@ -122,12 +127,15 @@ All bodies are JSON (`Content-Type: application/json`). Images are base64 JPEG (
   "task": "Put the cube in the bowl (TOP camera).",
   "howto": "",
   "howto_examples": [],
-  "privileged": false
+  "privileged": false,
+  "cameras": ["front"]
 }
 ```
 
 - **`task`**: the default task line on the screen. The cell's own `--task` overrides it.
 - **`howto`** and **`howto_examples`**: optional task-specific hints and `[situation, keys]` examples, added to the agent's prompt.
+- **`cameras`** (optional): names of extra cameras besides the top and wrist ones. `observe` then returns their images
+  under `cameras`, and the agent can show one with `look(name)`.
 
 ### `GET /rbp/observe`
 
@@ -150,10 +158,12 @@ All bodies are JSON (`Content-Type: application/json`). Images are base64 JPEG (
 | `arms` | yes | per arm: `gripper` (`"OPEN"` / `"CLOSED"`), `holding` (bool), `z_cm`; extra fields are logged |
 | `progress` | yes | `success` (bool) ends the episode as solved. Optional `chips`: up to two `[label, value]` readouts drawn on the screen. Other fields are logged |
 | `targets` | no | spots to fill, outlined on the top image (`poly` in top-image pixels, `filled`, `shape`) |
+| `cameras` | no | `{"front": {"jpeg": ...}}`: one image per name in `info.cameras` |
 
 ### `POST /rbp/act`
 
 The body is `{"unit": "MV_FWD", "arm": "arm"}` and the reply is a RESULT. An unknown unit or arm returns `ok: false`, not an HTTP error.
+A unit with arguments adds `args`: `{"unit": "MOVE", "arm": "arm", "args": {"dx": 0, "dy": 3, "dz": -4}}`.
 
 ### `POST /rbp/goto`
 
@@ -172,6 +182,41 @@ The body is `{}` and the reply is `{"ok": true}`. This is the E-STOP: stop all m
 This returns ground truth (object poses and the like) for scripted oracles, scoring and logs. It is only called
 when `info.privileged` is true, and it is never shown to an agent. Its shape is up to the robot; RoboSky's oracles
 expect the sorting-sim and X-Trainer shapes.
+
+## Actions with arguments (optional)
+
+The agent's action catalog is [`python/robosky/cell/actions.json`](../python/robosky/cell/actions.json); the cell serves
+the menu for the connected robot at `/api/keys` and builds the agent's prompt from it. For each action the cell picks
+one of three ways:
+
+| How | When | Example |
+| --- | --- | --- |
+| **native** | the robot lists the action's unit in `info.units` | a LIBERO bridge does `MOVE` with its own controller, in one motion |
+| **built** | otherwise, from the basic units | `move(0,6,0)` = `MV_FWD` x3; `pick(x,y)` = goto + `MV_DOWN` until the table + `GRASP` + `MV_UP` |
+| **not offered** | `turn`, `wipe`, `push_to`, `handover` and `wait` need the robot's own unit | the action is left out of the menu |
+
+Units with arguments (positions `x`, `y` are top-image ruler units 0..1000 like `goto`; distances and heights are cm;
+angles are degrees; directions are top-image directions like the keys):
+
+| Unit | `args` | Meaning |
+| --- | --- | --- |
+| `MOVE` | `dx, dy, dz` | move the gripper by (dx right, dy toward the top of the image, dz up) in one motion |
+| `ROTATE` | `yaw, pitch, roll` | turn the gripper by these angles (yaw about the vertical, + = counter-clockwise from above) |
+| `MOVE_TOOL` | `d` | move along the fingers' direction, d > 0 forward (push, insert), d < 0 back (pull out) |
+| `GRIP` | `w` | set the finger opening to w cm (0 = close) |
+| `WAIT` | `s` | let s seconds pass without moving (time only passes on the robot's side) |
+| `PICK` / `PLACE` | `x, y` (+ `h` for `PLACE`) | the whole pick / place routine |
+| `PRESS` | `x, y` | press a button or switch |
+| `PULL_OPEN` | `x, y, h, dx, dy` | grasp the handle at (x, y), h cm high, pull it by (dx, dy), let go |
+| `POUR` | `x, y, deg` | tilt the held container above (x, y) by deg (roll), then back |
+| `INSERT` | `x, y, d` | align above the hole at (x, y) and push in d cm |
+| `TURN` | `x, y, deg` | grasp the knob or lid at (x, y) and twist it by deg |
+| `WIPE` / `PUSH_TO` | `x1, y1, x2, y2` | wipe along a line / push an object from one point to another |
+| `HANDOVER` | none | pass the held object to the other arm |
+
+A native unit answers with a RESULT like any other; `halt: true` (a missed grasp in `PICK`, say) stops the batch.
+`scripts/check_bridge.py` lists the native units it found and checks that unlisted ones are refused; it does not
+press them, since they can move the robot a lot.
 
 ## Errors, threads, security
 
@@ -193,7 +238,8 @@ bridge whose protocol name differs.
 
 - `robosky.cell.bridge.BridgeServer(backend)` and `serve_bridge()` expose any Python object with
   `observe() / apply(unit, arm) / reset(seed)`, plus optional `goto(arm, x, y) / hold() / privileged()` and an
-  `arm_names` attribute. The same interface is used in-process by `SortingSim` and `XTrainerIsaacBackend`.
+  `arm_names` attribute. A backend with native units lists them in `units` and takes `apply(unit, arm, args)`;
+  `camera_names` lists extra cameras (images in `observe()["cameras"]`). The same interface is used in-process by `SortingSim` and `XTrainerIsaacBackend`.
 - `robosky.cell.bridge.RemoteBackend(url)` is the cell side; `scripts/run_cell.py --bridge URL` uses it.
 - `scripts/check_bridge.py URL` is the conformance check: it presses every required unit on the first arm,
   tries the pointer, E-STOP and malformed requests, and reports the round-trip time of each call.

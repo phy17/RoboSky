@@ -20,7 +20,26 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { SafetyGuard } = require("./safety-guard");
-const { parseKeySequence, keyTableText, netMove, compressKeys, MAX_KEYS_PER_BATCH } = require("./cell-keys");
+const { parseKeySequence, keyTableText, actionMenuText, netMove, compressKeys, MAX_KEYS_PER_BATCH } = require("./cell-keys");
+
+/**
+ * The robot's own action menu (the cell's /api/keys "actions"), or "" for a cell without one,
+ * which keeps the prompt byte-identical to the key-only prompt (--actions keys).
+ */
+function actionsBlock(actions) {
+  if (!actions || !actions.length) return "";
+  const names = new Set(actions.map((a) => a.name));
+  const eg = names.has("pick") && names.has("place")
+    ? ` For example "pick(612,548) place(868,452,10)" picks up the object at one point and drops it into a box there from 10 cm.`
+    : "";
+  return `
+MORE ACTIONS: choose freely between these, the keys and goto, whatever finishes the task in the fewest turns;
+each one counts as one action in the batch. Positions are ruler points (x,y), distances and heights are cm,
+angles are degrees. A skill (pick, place, ...) runs a whole routine and stops at the first surprise (a missed
+grasp, a refused move); LAST KEYS then says where it stopped.${eg}
+${actionMenuText(actions)}
+`;
+}
 
 function replyFormat(keysFirst) {
   return keysFirst
@@ -35,7 +54,7 @@ function example(keysFirst, say, keys, done = false) {
 }
 
 /** Prompt for cells without a pointer: keys only (the original RoboSky prompt). */
-function keysOnlyPrompt(task, keysFirst) {
+function keysOnlyPrompt(task, keysFirst, actions = []) {
   const ex = (say, keys, done) => example(keysFirst, say, keys, done);
   return `You operate a two-arm robot by LOOKING AT ITS SCREEN and PRESSING KEYS, like playing a game.
 
@@ -57,7 +76,7 @@ THE SCREEN
 KEYS (one key = one step; moves are 2 cm)
 ${keyTableText()}
 w/s/a/d move toward the top/bottom/left/right of the TOP CAMERA image.
-
+${actionsBlock(actions)}
 HOW TO PICK AND PLACE ONE PART
 1. Choose the arm: press 1 (left) or 2 (right). Prefer the arm on the same side as the destination box.
 2. Raise to about 12-20 cm (r) before travelling, so you do not knock other parts.
@@ -93,9 +112,9 @@ Set "done": true (with empty keys) only when the "Task done" chip shows YES.`;
 }
 
 /** Prompt for cells with the goto pointer: travel and align by pointing, keys for corrections. */
-function pointerPrompt(task, keysFirst, howto = "", howtoExamples = []) {
+function pointerPrompt(task, keysFirst, howto = "", howtoExamples = [], actions = []) {
   const ex = (say, keys, done) => example(keysFirst, say, keys, done);
-  if (howto) return pointerPromptWithHowto(task, keysFirst, howto, howtoExamples);
+  if (howto) return pointerPromptWithHowto(task, keysFirst, howto, howtoExamples, actions);
   return `You operate a two-arm robot by LOOKING AT ITS SCREEN and using its KEYBOARD and MOUSE, like playing a game.
 
 TASK: ${task}
@@ -122,9 +141,11 @@ ACTIONS (one reply = one batch, run in order)
 ${keyTableText()}
 w/s/a/d move 2 cm toward the top/bottom/left/right of the TOP CAMERA image: use them only for small corrections.
 f at the table and r at the top do nothing, so "f*10" always ends at the table.
-
+${actionsBlock(actions)}
 HOW TO SORT A PART
-1. Use the arm on the same side as the part's destination box: 1 = left arm, 2 = right arm.
+1. Use the arm on the same side as the part's destination box: 1 = left arm, 2 = right arm. Find the BLUE and the
+   RED box on the TOP camera first: either box can be on either side, so never assume (the examples below are from
+   another layout). An arm cannot reach far into the other half of the table ("could not reach").
 2. PICK in one reply: "goto(x,y) f*10 g r*9", with (x,y) = the CENTRE of the part read from the rulers:
    travel there, lower to the table, grasp, lift.
 3. PLACE in one reply: "goto(x,y) o", with (x,y) = the MIDDLE of the correct box; then check the box count went up.
@@ -165,9 +186,9 @@ Set "done": true (with empty keys) only when the "Task done" chip shows YES.`;
  * scene): the screen and action sections are shared, the procedure and examples come from the
  * cell (/api/state howto, howto_examples).
  */
-function pointerPromptWithHowto(task, keysFirst, howto, howtoExamples) {
+function pointerPromptWithHowto(task, keysFirst, howto, howtoExamples, actions = []) {
   const ex = (say, keys, done) => example(keysFirst, say, keys, done);
-  const base = pointerPrompt(task, keysFirst);
+  const base = pointerPrompt(task, keysFirst, "", [], actions);
   const head = base.slice(0, base.indexOf("HOW TO SORT A PART"));
   const rules = base.slice(base.indexOf("RULES\n"), base.indexOf("EXAMPLES OF GOOD REPLIES"));
   const examples = howtoExamples.map(([say, keys]) => ex(say, keys));
@@ -182,8 +203,24 @@ ${replyFormat(keysFirst)}
 Set "done": true (with empty keys) only when the "Task done" chip shows YES.`;
 }
 
-function systemPrompt(task, { pointer = false, keysFirst = false, howto = "", howtoExamples = [] } = {}) {
-  return pointer ? pointerPrompt(task, keysFirst, howto, howtoExamples) : keysOnlyPrompt(task, keysFirst);
+function systemPrompt(task, { pointer = false, keysFirst = false, howto = "", howtoExamples = [], actions = [], selfJudge = false } = {}) {
+  const p = pointer ? pointerPrompt(task, keysFirst, howto, howtoExamples, actions) : keysOnlyPrompt(task, keysFirst, actions);
+  return selfJudge ? selfJudgePrompt(p) : p;
+}
+
+/**
+ * Self-judged runs (--self-judge): the cell shows no progress and no "Task done" chip, so the model alone
+ * decides when the task is finished; its "done" ends the run (the cell's own check is only logged).
+ */
+function selfJudgePrompt(p) {
+  return p
+    .replace(/, the task's progress, and "Task done"\./, ". No chip tells you whether the task is done.")
+    .replace(/, the number\n {2}of parts in each box, and "Task done"\./, ". No chip tells you whether the task is done.")
+    .replace(/ and (?:Task done shows YES|"Task done" shows YES)\./g, ", as the TOP camera shows.")
+    .replace(
+      /Set "done": true \(with empty keys\) only when the "Task done" chip shows YES\./,
+      'Set "done": true (with empty keys) when you have checked on the TOP camera that the task is complete. Nobody\nchecks it for you, and the run ends there.',
+    );
 }
 
 function turnText({ turn, history, warnings }) {
@@ -196,7 +233,7 @@ function turnText({ turn, history, warnings }) {
 }
 
 class ScreenAgent {
-  constructor({ screen, policy, task, maxTurns = 150, timeLimitS = 1800, maxFailures = 6, guard, onEvent, tracePath, frameDir, pointer, keysFirst = false, earlyPress = true, howto = "", howtoExamples = [] } = {}) {
+  constructor({ screen, policy, task, maxTurns = 150, timeLimitS = 1800, maxFailures = 6, guard, onEvent, tracePath, frameDir, pointer, keysFirst = false, earlyPress = true, howto = "", howtoExamples = [], actions = [], selfJudge = false } = {}) {
     this.screen = screen;
     this.policy = policy;
     this.task = task;
@@ -213,6 +250,8 @@ class ScreenAgent {
     this.earlyPress = Boolean(earlyPress);
     this.howto = howto || "";
     this.howtoExamples = howtoExamples || [];
+    this.actions = actions || [];
+    this.selfJudge = Boolean(selfJudge);
     this.stopped = false;
   }
 
@@ -227,6 +266,15 @@ class ScreenAgent {
     this.onEvent(row);
   }
 
+  async _progress() {
+    try {
+      const st = await this.screen.state({ privileged: false });
+      return st.progress === undefined ? { success: Boolean(st.success) } : st.progress;
+    } catch {
+      return null;
+    }
+  }
+
   async _isDone() {
     try {
       const st = await this.screen.state({ privileged: false });
@@ -239,7 +287,7 @@ class ScreenAgent {
   async run() {
     const t0 = Date.now();
     const history = [];
-    const system = systemPrompt(this.task, { pointer: this.pointer, keysFirst: this.keysFirst, howto: this.howto, howtoExamples: this.howtoExamples });
+    const system = systemPrompt(this.task, { pointer: this.pointer, keysFirst: this.keysFirst, howto: this.howto, howtoExamples: this.howtoExamples, actions: this.actions, selfJudge: this.selfJudge });
     const totals = { turns: 0, keys: 0, modelMs: 0, captureMs: 0, pressMs: 0, failures: 0, parseErrors: 0, earlyTurns: 0 };
     let prevHash = null;
     let lastKeys = [];
@@ -360,6 +408,11 @@ class ScreenAgent {
       }
 
       if (out.done === true && keys.length === 0) {
+        if (this.selfJudge) {  // the model decides; the cell's own check is logged for evaluation only
+          status = "claimed_done";
+          this._record({ turn, t: Date.now(), model_ms: decision.ms, say, done: true, cell_success: await this._isDone() });
+          break;
+        }
         if (await this._isDone()) {
           status = "success";
           this._record({ turn, t: Date.now(), model_ms: decision.ms, say, done: true, verified: true });
@@ -418,8 +471,9 @@ class ScreenAgent {
         result: res.result_line,
         cell_timing: res.timing,
         usage: decision.usage,
+        ...(this.selfJudge ? { cell_progress: await this._progress() } : {}),  // evaluation only, never in the prompt
       });
-      const done = typeof res.success === "boolean" ? res.success : await this._isDone();
+      const done = this.selfJudge ? false : typeof res.success === "boolean" ? res.success : await this._isDone();
       if (done) {
         status = "success";
         break;
@@ -446,10 +500,14 @@ class ScreenAgent {
       pointer: this.pointer,
       keysFirst: this.keysFirst,
     };
+    if (this.selfJudge) {
+      summary.selfJudge = true;
+      summary.cellSuccess = await this._isDone();  // the cell's own check of the final state, never shown to the model
+    }
     this._record({ summary });
     if (this.trace) fs.closeSync(this.trace);
     return summary;
   }
 }
 
-module.exports = { ScreenAgent, systemPrompt, turnText };
+module.exports = { ScreenAgent, systemPrompt, selfJudgePrompt, turnText };

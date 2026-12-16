@@ -10,6 +10,8 @@
  *   node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 0-2 --no-pointer
  *   node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 0-2
  *   node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 0-2 --fast
+ *   # the action menu shown to the model: all (default) | motion (no skills) | keys (v0.3 prompt)
+ *   node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 0-4 --fast --actions keys
  *
  * Takes the same policy options as scripts/screen_agent.js. Writes runs/bench_<time>/ with one
  * trace per seed and bench.json; prints a per-seed table and the totals.
@@ -20,7 +22,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { HttpScreen } = require("../src/cell-screens");
 const { ScreenAgent } = require("../src/screen-agent");
-const { parseArgs, makePolicy, loadDotEnv } = require("./screen_agent");
+const { parseArgs, makePolicy, loadDotEnv, pickActions } = require("./screen_agent");
 
 const ROOT = path.join(__dirname, "..");
 
@@ -65,6 +67,8 @@ async function main() {
   }
   loadDotEnv();
   const seeds = seedList(args.seeds || "0-4");
+  const actionLevel = args.actions || "all";
+  pickActions(actionLevel, []); // fail early on a bad --actions
   const { proc, url } = await startCell();
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const outDir = args["run-dir"] || path.join(ROOT, "runs", `bench_${stamp}`);
@@ -86,6 +90,7 @@ async function main() {
         task: st.task,
         pointer: args["no-pointer"] ? false : screen.pointer,
         keysFirst: Boolean(args.fast || args["keys-first"]),
+        actions: pickActions(actionLevel, screen.actions || []),
         earlyPress: !args["no-early"],
         maxTurns: Number(args["max-turns"] || 120),
         timeLimitS: Number(args["time-limit"] || 900),
@@ -124,6 +129,7 @@ async function main() {
     pointer: !args["no-pointer"],
     fast: Boolean(args.fast),
     pointNoise: Number(args["point-noise"] || 0),
+    actions: actionLevel,
     seeds,
     successRate: `${ok.length}/${rows.length}`,
     meanTurns: Math.round((rows.reduce((a, r) => a + r.turns, 0) / rows.length) * 10) / 10,
@@ -132,7 +138,7 @@ async function main() {
     rows,
   };
   fs.writeFileSync(path.join(outDir, "bench.json"), JSON.stringify(agg, null, 2));
-  console.log(`\n${agg.policy} | pointer ${agg.pointer} | fast ${agg.fast} | noise ${agg.pointNoise}: success ${agg.successRate}, mean turns ${agg.meanTurns}, mean wall ${agg.meanWallS} s  -> ${path.relative(ROOT, outDir)}/bench.json`);
+  console.log(`\n${agg.policy} | pointer ${agg.pointer} | fast ${agg.fast} | actions ${agg.actions} | noise ${agg.pointNoise}: success ${agg.successRate}, mean turns ${agg.meanTurns}, mean wall ${agg.meanWallS} s  -> ${path.relative(ROOT, outDir)}/bench.json`);
 }
 
 main().catch((e) => {

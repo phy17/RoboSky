@@ -27,7 +27,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha1 = (buf) => crypto.createHash("sha1").update(buf).digest("hex");
 
 class CellClient {
-  constructor({ cellUrl = "http://127.0.0.1:8780", fetchFn = globalThis.fetch, source = "agent", timeoutMs = 130000 } = {}) {
+  constructor({ cellUrl = "http://127.0.0.1:8780", fetchFn = globalThis.fetch, source = "agent", timeoutMs = 910000 } = {}) {
     this.base = cellUrl.replace(/\/+$/, "");
     this.fetchFn = fetchFn;
     this.source = source;
@@ -72,9 +72,12 @@ class CellClient {
   /** Does this cell take goto(x,y)? (older cells and the Isaac build before it do not) */
   async detectPointer() {
     try {
-      this.pointer = Boolean((await this._json("/api/keys")).pointer);
+      const k = await this._json("/api/keys");
+      this.pointer = Boolean(k.pointer);
+      this.actions = Array.isArray(k.actions) ? k.actions : []; // this robot's action menu (actions.json)
     } catch {
       this.pointer = false;
+      this.actions = [];
     }
     return this.pointer;
   }

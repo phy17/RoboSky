@@ -38,6 +38,7 @@ from .keys import POINTER_RANGE, STEP_M, YAW_STEP_DEG
 LOW_TRAVEL_M = 0.08      # fingertips below this height above the table: goto only for short corrections
 LOW_TRAVEL_MAX_M = 0.06  # (a long move that low would sweep parts off the table)
 GOTO_WAYPOINT_M = 0.03   # a goto is driven as IK waypoints this far apart (a key is 2 cm)
+WAYPOINT_TOL_M = 0.015   # intermediate waypoints only need to be roughly on the path; the last one is exact
 DOT_HEIGHT_M = 0.012     # the screen dot (and the goto plane) sits this far above the table
 
 TASK_TEXT = "Put the good (clean) parts into the BLUE box and the dirty parts into the RED box."
@@ -67,6 +68,49 @@ HI_TASK_FREE = ("Spell the word Hi on the table with the 9 orange cubes and the 
                 "(H = 3 columns of 3 cubes with only the middle row in the centre column; i = 2 stacked cubes "
                 "with the ball as its dot above them).")
 HI_CELL_TOL_M = 0.022   # a part within this distance of a spot's centre fills it
+SPELL_TASK = 'Spell the word "Hi" like the SKETCH with the orange cubes and the ball, so that it reads Hi on the TOP camera.'
+SPELL_HOWTO = """- The SKETCH (right panel, below the arm chips) shows what the word should look like: each square is one
+  cube, the round dot is the ball. It shows only the shape: where the word goes on the table and how big it is
+  are up to you, but keep its proportions: the H's three columns equally spaced (its bar exactly halfway between
+  its legs), all rows equally spaced, the i's bottom level with the H's. Plan all 10 points before you start, so
+  that each one is a point an arm can reach. Nothing on the table or on the screen tells you whether the word is
+  right: judge it yourself on the TOP camera.
+- One reply can move one part: "goto(cx,cy) f*10 g r*4 goto(sx,sy) f*10 o" = travel to the centre of a loose part,
+  lower, grasp, lift 8 cm, travel to where it should go, lower until it touches the table, release. The release
+  opens the fingers gently and backs the gripper up to 8 cm. The skills (pick, place, ...) do the same.
+- The open gripper is about 10 cm wide: a part closer than about 7 cm (centre to centre) to the spot you lower onto
+  gets pushed. That is about 50 units left-right or 65 units up-down on the rulers.
+- Where each arm can set a part down on the table (measured on this robot; further toward the middle is
+  "could not reach"): the LEFT arm up to x = 500 for y <= 660, up to x = 460 at y = 760, up to x = 420 at y = 860;
+  the RIGHT arm from x = 500 for y <= 660, from x = 540 at y = 760, from x = 580 at y = 860. Press h (both arms
+  home) before switching arms, so the arms never meet.
+- With both arms home, the arms hide the table above about y = 600 on the rulers, and their dots and rings sit
+  at about (372,639) and (628,639), covering what lies under them: a part there may look missing when it is not.
+- Never set a part down touching another one: two parts that touch cannot be grasped again (the fingers land on
+  the neighbour and close on nothing).
+- A part a few cm off or turned is fine, as long as the letters keep the sketch's shape. Do not straighten parts
+  that are roughly right, since every extra grasp next to the word can knock a part.
+- A missed grasp stops the batch ("grasp caught nothing"): compare the dot with the part, correct the point, retry.
+- When you think the word is finished, press h so the arms do not hide it, check it on the TOP camera, fix what is
+  wrong, and only then reply done."""
+SPELL_EXAMPLES = (
+    ("Left arm: move the loose cube at (231,612) to (395,575).", "1 goto(231,612) f*10 g r*4 goto(395,575) f*10 o"),
+    ("Switching to the right arm: both arms home first.", "h 2 goto(861,640) f*10 g r*4 goto(652,650) f*10 o"),
+    ("Grasp missed: the dot is about 2 cm right of the cube centre.", "goto(244,612) g r*4 goto(470,575) f*10 o"),
+)
+TOWER_TASK = ("Build a tower of {n} orange cubes: stack {n} cubes one on top of another, anywhere on the table "
+              "(TOP camera). The ball is not needed.")
+TOWER_HOWTO = """- Choose the base: a cube near the middle of the table that stays where it is (or put one there first).
+- Put each next cube on top of the tower, over its centre. Every cube is 4.5 cm tall, so the top of the tower is
+  4.5 cm above the table with one cube, 9 cm with two, 13.5 cm with three.
+- After every cube, check the tower on the TOP camera and the WRIST camera: a cube that is off-centre makes the
+  next one fall. The chip "Tower height" counts the cubes standing on each other.
+- Each arm reaches only its own half of the table: use the arm on the side where the cube and the tower are
+  (1 = left, 2 = right), and press h (both arms home) before switching arms."""
+TOWER_EXAMPLES = (
+    ("The base cube is at (520,700). Take a cube from the left and set it on the base.", "1 goto(274,650) f*10 g r*9 goto(520,700) f*2 o"),
+    ("Two cubes stand; the third goes on top with the right arm.", "h 2 goto(727,635) f*10 g r*9 goto(520,700) o"),
+)
 HI_HOWTO = """- The TOP CAMERA shows where every part goes: each WHITE SQUARE needs one orange cube, the WHITE CIRCLE (the
   dot of the i, above the i's two squares) needs the BALL. They are target marks on the table, not grippers; a
   filled one turns GREEN and the chip "Hi spots filled" counts them. Never move a part that already sits on its
@@ -111,11 +155,15 @@ def _u8(t) -> np.ndarray:
 class XTrainerIsaacBackend:
     name = "xtrainer_isaac_task1"
     task = TASK_TEXT
+    # the key units + MOVE(dx, dy, dz): one straight IK motion (actions.py uses it for move(..) and to
+    # lower / lift inside skills instead of 2 cm key steps)
+    units = ("MV_FWD", "MV_BACK", "MV_LEFT", "MV_RIGHT", "MV_UP", "MV_DOWN", "ROTATE_CCW", "ROTATE_CW",
+             "GRASP", "RELEASE", "HOME", "MOVE")
 
     def __init__(self, device: str = "cuda:0", seed: int = 0, orient: str = "hold",
                  tol_m: float = 0.004, max_iters: int = 12, arm_gain: float = 4.0, grip_stiffness: float = 2000.0,
                  parts_mode: str = "cubes", cube_size: float = 0.045, hi_free: bool = False, hi_word: str = "Hi",
-                 cam_scale: float = 1.0):
+                 cam_scale: float = 1.0, goal: str = ""):
         self.orient = orient
         self.tol_m = tol_m
         self.max_iters = max_iters
@@ -151,8 +199,14 @@ class XTrainerIsaacBackend:
         cfg.recorders = None
         self.parts_mode = parts_mode
         self.cube_size = cube_size
-        self.hi_free = hi_free
-        self.hi_cells = []  # "hi" scene: (col, row, x, y, shape) of every spot of the word
+        self.goal = goal  # "tower3": in the hi scene without squares, stack 3 cubes (progress = tower height)
+        self.tower_n = int(goal[5:] or 3) if goal.startswith("tower") else 0
+        self.hi_free = hi_free or bool(self.tower_n) or goal == "spell"
+        self.hi_cells = []
+        self.frame_hook = None  # set by a recording cell: called at every waypoint of a long move (smooth videos)
+        self.sim_s = 0.0  # simulated seconds and fingertip path per arm, for action-efficiency metrics
+        self.path_m = {"left": 0.0, "right": 0.0}
+        self._last_tips = None  # "hi" scene: (col, row, x, y, shape) of every spot of the word
         self.hi_word = hi_word
         if parts_mode == "hi":
             pattern, col_m = (HI_PATTERN_CAPS, 0.06) if hi_word == "HI" else (HI_PATTERN, HI_COL_M)
@@ -220,6 +274,14 @@ class XTrainerIsaacBackend:
             self.task = HI_TASK_FREE if hi_free else (HI_TASK_CAPS if hi_word == "HI" else HI_TASK)
             self.howto = HI_HOWTO_FREE if hi_free else HI_HOWTO
             self.howto_examples = [list(e) for e in HI_EXAMPLES]
+            if goal == "spell":  # no marks and no layout hints: the agent designs the word and judges it itself
+                self.task = SPELL_TASK
+                self.howto = SPELL_HOWTO
+                self.howto_examples = [list(e) for e in SPELL_EXAMPLES]
+            if self.tower_n:
+                self.task = TOWER_TASK.format(n=self.tower_n)
+                self.howto = TOWER_HOWTO
+                self.howto_examples = [list(e) for e in TOWER_EXAMPLES]
         self.parts = self.good + self.bad
         self.kind = {n: "clean" for n in self.good} | {n: "dirty" for n in self.bad}
         if parts_mode in ("cubes", "hi"):
@@ -247,6 +309,28 @@ class XTrainerIsaacBackend:
                 env.scene.write_data_to_sim()
                 env.sim.step(render=False)
                 env.scene.update(dt=env.physics_dt)
+                self.sim_s += env.physics_dt
+            self._track_path()
+
+    def _track_path(self) -> None:
+        if not getattr(self, "finger_tip_local", None):  # before the first reset: no fingertips yet
+            return
+        tips = {a: self._tip(a) for a in ("left", "right")}
+        if self._last_tips is not None:
+            for a in tips:
+                self.path_m[a] += float(torch.linalg.norm(tips[a] - self._last_tips[a]))
+        self._last_tips = tips
+
+    def _waypoint_frame(self, k: int, n: int) -> None:
+        """A frame for the recording at an intermediate waypoint (the cell records the last one itself)."""
+        if self.frame_hook is not None and k < n:
+            self._dirty = True
+            self.frame_hook()
+
+    def motion_stats(self) -> dict:
+        """Simulated seconds so far and each fingertip's path length: the robot's own time and travel
+        (wall-clock time on a shared server measures the computer, not the robot)."""
+        return {"sim_s": self.sim_s, "path_cm": {a: v * 100 for a, v in self.path_m.items()}}
 
     def _render(self) -> None:
         for _ in range(2):  # cameras run at 30 Hz, an env step is 1/60 s
@@ -419,44 +503,89 @@ class XTrainerIsaacBackend:
         With ``hi_free`` the word may sit anywhere and at any spacing, so the squares are first
         fitted to the cubes (translation from every cube/square pair, a few spacings).
         """
+        rest = self._resting_parts()
+        base = [(x, y) for _, _, x, y, _ in self.hi_cells]
+        want = [shape for *_, shape in self.hi_cells]
+        scales = (0.8, 0.9, 1.0, 1.1, 1.25, 1.4) if self.hi_free and rest else None
+        filled, on, _ = self._fit_cells(base, want, rest, scales)
+        return filled, on
+
+    def _resting_parts(self) -> dict:
+        """Parts lying on the table (not held, not stacked): name -> (x, y)."""
         held = {n for a in ("left", "right") if self.holding[a] for n in [self._nearest_part(a)[0]] if n}
         rest = {}
         for n in self.parts:
             c = self._center(n)
             if n not in held and float(c[2]) < self.table_z + self.cube_size + 0.01:
                 rest[n] = (float(c[0]), float(c[1]))
-        base = [(x, y) for _, _, x, y, _ in self.hi_cells]
-        want = [shape for *_, shape in self.hi_cells]
+        return rest
+
+    def _fit_cells(self, base, want, rest, scales):
+        """Best fit of a pattern of spots to the resting parts: (filled per spot, part -> spot, fitted spots).
+
+        scales=None: the spots stay where they are; else the pattern may move anywhere and scale by these factors
+        (one translation tried per part/spot pair).
+        """
+        cx = sum(x for x, _ in base) / len(base)
+        cy = sum(y for _, y in base) / len(base)
         fits = [(0.0, 0.0, 1.0)]
-        if self.hi_free and rest:
-            cx = sum(x for x, _ in base) / len(base)
-            cy = sum(y for _, y in base) / len(base)
+        if scales:
             fits = []
-            for sc in (0.8, 0.9, 1.0, 1.1, 1.25, 1.4):
+            for sc in scales:
                 scaled = [(cx + (x - cx) * sc, cy + (y - cy) * sc) for x, y in base]
                 for (qx, qy) in rest.values():
                     for (bx, by) in scaled:
                         fits.append((qx - bx, qy - by, sc))
-        best = ([False] * len(base), {})
+        best, best_key = ([False] * len(base), {}, list(base)), (0, 0.0)
         for tx, ty, sc in fits:
-            cx = sum(x for x, _ in base) / len(base)
-            cy = sum(y for _, y in base) / len(base)
             cells = [(cx + (x - cx) * sc + tx, cy + (y - cy) * sc + ty) for x, y in base]
             tol = HI_CELL_TOL_M * max(1.0, sc)
-            used, filled, on = set(), [], {}
+            used, filled, on, resid = set(), [], {}, 0.0
             for k, (x, y) in enumerate(cells):
-                hit = None
+                hit, hd = None, tol
                 for n, (qx, qy) in rest.items():
-                    if n not in used and self._shape(n) == want[k] and math.hypot(qx - x, qy - y) <= tol:
-                        hit = n
-                        break
+                    dd = math.hypot(qx - x, qy - y)
+                    if n not in used and self._shape(n) == want[k] and dd <= hd:
+                        hit, hd = n, dd
                 filled.append(hit is not None)
                 if hit:
                     used.add(hit)
                     on[hit] = k
-            if sum(filled) > sum(best[0]):
-                best = (filled, on)
+                    resid += hd
+            key = (sum(filled), -resid)  # more spots filled; among equals the closest fit (the true size)
+            if key > best_key:
+                best, best_key = (filled, on, cells), key
         return best
+
+    SPELL_SCALES = (0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6, 1.8, 2.0, 2.2)
+
+    def _spell_status(self) -> dict:
+        """Self-judged "spell Hi" (logged, never shown to the agent): each letter fitted on its own, anywhere and at
+        0.8x-2.2x the sketch's size; the word reads Hi when both letters are complete, the i stands to the right of
+        the H, their bottoms are level (within half a row) and their sizes match (within 1.6x)."""
+        rest = self._resting_parts()
+        letters = {}
+        for name, cols in (("H", (0, 1, 2)), ("i", (5,))):
+            idx = [k for k, (c, *_rest) in enumerate(self.hi_cells) if c in cols]
+            base = [(self.hi_cells[k][2], self.hi_cells[k][3]) for k in idx]
+            want = [self.hi_cells[k][4] for k in idx]
+            pool = {n: q for n, q in rest.items() if n not in letters.get("H", {}).get("on", {})}
+            filled, on, cells = self._fit_cells(base, want, pool, self.SPELL_SCALES)
+            sc = math.hypot(cells[0][0] - cells[-1][0], cells[0][1] - cells[-1][1]) / max(
+                1e-9, math.hypot(base[0][0] - base[-1][0], base[0][1] - base[-1][1]))
+            rows = [self.hi_cells[k][1] for k in idx]
+            bottom = [cells[j][1] for j, r in enumerate(rows) if r == max(rows)]
+            letters[name] = {"n": sum(filled), "of": len(idx), "on": on, "scale": sc,
+                             "x": max(x for x, _ in cells) if name == "H" else min(x for x, _ in cells),
+                             "bottom_y": sum(bottom) / len(bottom)}
+        H, i = letters["H"], letters["i"]
+        complete = H["n"] == H["of"] and i["n"] == i["of"]
+        arranged = (i["x"] > H["x"] + 0.3 * HI_COL_M * H["scale"]
+                    and abs(i["bottom_y"] - H["bottom_y"]) <= 0.5 * HI_ROW_M * max(H["scale"], i["scale"])
+                    and max(H["scale"], i["scale"]) <= 1.6 * min(H["scale"], i["scale"]))
+        return {"H": f"{H['n']} / {H['of']}", "i": f"{i['n']} / {i['of']}", "arranged": bool(complete and arranged),
+                "scale": [round(H["scale"], 2), round(i["scale"], 2)],
+                "success": bool(complete and arranged and not any(self.holding.values()))}
 
     def _layout_cubes(self, seed) -> None:
         """Put the cubes on the table and park the six Nova parts out of view.
@@ -637,8 +766,9 @@ class XTrainerIsaacBackend:
         n = max(1, math.ceil(dist / GOTO_WAYPOINT_M))
         for k in range(1, n + 1):
             wp = start + (goal - start) * (k / n)
-            err = self._ik_to(arm, wp)
-            if err > 0.012:
+            err = self._ik_to(arm, wp, tol=None if k == n else WAYPOINT_TOL_M)
+            self._waypoint_frame(k, n)
+            if err > (0.012 if k == n else 2 * WAYPOINT_TOL_M):
                 self.target[arm] = self._tip(arm).clone()
                 self._dirty = True
                 moved = float(torch.linalg.norm(self.target[arm][:2] - start[:2]))
@@ -703,6 +833,48 @@ class XTrainerIsaacBackend:
         self._render()
         self._calibrate_keys()
 
+    def push_part(self, part: str = "auto", dx: float = 0.0, dy: float = 10.0, yaw: float = 30.0, steps: int = 12):
+        """Generator: shove one part dx cm toward the image right and dy cm toward the image top (turning it by yaw),
+        in ``steps`` small moves (the caller may render after each), then let physics settle. A disturbance for
+        recovery demos; never a part an arm is holding. Returns a RESULT."""
+        name = part
+        if part in (None, "", "auto"):
+            if self.tower_n:
+                h, col = self._tower_height()
+                name = col[-1] if h >= 2 else None
+            elif self.parts_mode == "hi" and not self.hi_free:
+                _, on = self._hi_cells_status()
+                placed = [n for n in on if on[n] is not None and n != "ball"]
+                name = placed[len(placed) // 2] if placed else None
+            else:
+                name = self.parts[0]
+        if name not in self.parts:
+            return {"ok": False, "msg": f"no part to push ({part})"}
+        held = [a for a in ("left", "right") if self.holding[a] and self._nearest_part(a)[0] == name]
+        if held:
+            return {"ok": False, "msg": f"{name} is held by the {held[0]} arm"}
+        obj = self.env.scene[name]
+        p0 = obj.data.root_pos_w[0].clone()
+        q0 = obj.data.root_quat_w[0].clone()
+        (rx, ry), (ux, uy) = self.key_dirs["d"], self.key_dirs["w"]
+        d = torch.tensor([dx * rx + dy * ux, dx * ry + dy * uy, 0.0], device=self.dev) / 100
+        zero = torch.zeros(1, 6, device=self.dev)
+        for k in range(1, steps + 1):
+            a = k / steps
+            half = math.radians(yaw) * a / 2
+            qz = torch.tensor([math.cos(half), 0.0, 0.0, math.sin(half)], device=self.dev)
+            pose = torch.cat([p0 + d * a, quat_mul(qz[None], q0[None])[0]])[None]
+            obj.write_root_pose_to_sim(pose)
+            obj.write_root_velocity_to_sim(zero)
+            self._quiet_step(2)
+            self._dirty = True
+            yield name
+        self._quiet_step(45)  # let it fall / settle
+        self._dirty = True
+        end = obj.data.root_pos_w[0] - self.origin
+        return {"ok": True, "part": name, "msg": f"pushed {name} by ({dx:g},{dy:g}) cm; it came to rest at "
+                f"{self.panel_xy([float(end[0]), float(end[1])])}"}
+
     def hold(self) -> None:
         """E-stop: freeze both arms where they are."""
         q = self.robot.data.joint_pos[0]
@@ -725,7 +897,7 @@ class XTrainerIsaacBackend:
                 return k
         return max_steps
 
-    def _ik_to(self, arm: str, p_target: torch.Tensor) -> float:
+    def _ik_to(self, arm: str, p_target: torch.Tensor, tol: float | None = None, stall_stop: bool = False) -> float:
         """Newton steps of damped least squares, each evaluated on the SETTLED arm.
 
         Integrating IK on the measured state while the arm still lags its command makes it
@@ -737,6 +909,8 @@ class XTrainerIsaacBackend:
         q_pref = self.robot.data.default_joint_pos[0, aj]
         q_target = self._target_quat(arm)
         err_p = float("inf")
+        tol_m = self.tol_m if tol is None else tol
+        errs = []
         for it in range(self.max_iters):
             self._settle(aj)
             jac = self.robot.root_physx_view.get_jacobians()[0]
@@ -758,7 +932,12 @@ class XTrainerIsaacBackend:
             if self.debug is not None:
                 lag = float(torch.linalg.norm(self.q_cmd[aj] - self.robot.data.joint_pos[0, aj]))
                 self.debug.append({"it": it, "err_p": err_p, "err_r": err_r, "lag": lag})
-            if err_p < self.tol_m and err_r < 0.05:
+            if err_p < tol_m and err_r < 0.05:
+                break
+            errs.append(err_p)
+            # the fingertips stopped getting closer: under a held part's load the soft arm settles a few mm short
+            # (close enough, within the 1.2 cm a move is judged by), or, lowering, it presses on a surface
+            if len(errs) >= 3 and errs[-3] - errs[-1] < 0.001 and (stall_stop or err_p < 0.012):
                 break
             e_p = e_p * min(1.0, 0.03 / max(err_p, 1e-9))
             if self.orient == "hold":
@@ -795,7 +974,64 @@ class XTrainerIsaacBackend:
 
     HOLD_DIST = 0.03  # a held part's surface stays within 3 cm of the fingertip midpoint
 
-    def apply(self, token: str, arm: str) -> dict:
+    def height_cm(self, arm: str) -> float:
+        """Fingertip height above the table, without rendering (actions.py reads it inside skills)."""
+        return (float(self._tip(arm)[2]) - self.table_z) * 100
+
+    def _move(self, arm: str, a: dict) -> dict:
+        """MOVE: dx cm toward the image right, dy toward the image top, dz up, as one straight IK motion
+        through the same waypoints as goto. Clamped at the table (like f) and at the top (like r); a long
+        sideways move that ends or starts below the low-travel height is refused, like a low goto."""
+        dx, dy, dz = (float(a.get(k, 0.0) or 0.0) / 100 for k in ("dx", "dy", "dz"))
+        start = self.target[arm].clone()
+        goal = start.clone()
+        (rx, ry), (ux, uy) = self.key_dirs["d"], self.key_dirs["w"]
+        goal[0] += dx * rx + dy * ux
+        goal[1] += dx * ry + dy * uy
+        goal[2] += dz
+        floor = self.grasp_z + 0.003 if self.holding[arm] else self.floor_z
+        note = ""
+        if float(goal[2]) < floor:
+            goal[2], note = floor, " (stopped at the table)"
+        if float(goal[2]) > self.table_z + 0.40:
+            goal[2], note = self.table_z + 0.40, " (at its highest point)"
+        side = float(torch.linalg.norm(goal[:2] - start[:2]))
+        low = min(float(start[2]), float(goal[2])) - self.table_z
+        if side > LOW_TRAVEL_MAX_M and low < LOW_TRAVEL_M:
+            return {"ok": False, "msg": f"blocked: a {side * 100:.0f} cm sideways move this low ({low * 100:.0f} cm) "
+                                        f"would sweep the table; raise first"}
+        dist = float(torch.linalg.norm(goal - start))
+        if dist > 1e-4:
+            n = max(1, math.ceil(dist / GOTO_WAYPOINT_M))
+            for k in range(1, n + 1):
+                down = float(goal[2]) < float(start[2]) - 1e-4
+                wp = start + (goal - start) * (k / n)
+                err = self._ik_to(arm, wp, tol=None if k == n else WAYPOINT_TOL_M, stall_stop=down)
+                self._waypoint_frame(k, n)
+                if err <= (0.012 if k == n else 2 * WAYPOINT_TOL_M):
+                    continue
+                if down and float(self._tip(arm)[2]) > float(wp[2]) + 0.005:
+                    # lowering met something (a box floor, a tower): stop there, it is not an error
+                    self.target[arm] = self._tip(arm).clone()
+                    self._dirty = True
+                    slip = self._check_slip(arm)
+                    if slip:
+                        return slip
+                    return {"ok": True, "msg": f"{arm} gripper stopped on contact at height {self.height_cm(arm):.0f} cm", "contact": True}
+                self.target[arm] = self._tip(arm).clone()
+                self._dirty = True
+                moved = float(torch.linalg.norm(self.target[arm] - start))
+                return {"ok": False, "msg": f"blocked: could not reach (stopped after {moved * 100:.0f} of {dist * 100:.0f} cm)"}
+            self.target[arm] = goal
+            self._dirty = True
+            slip = self._check_slip(arm)
+            if slip:
+                return slip
+        return {"ok": True, "msg": f"{arm} gripper moved {dist * 100:.0f} cm, height {self.height_cm(arm):.0f} cm{note}"}
+
+    def apply(self, token: str, arm: str, args: dict | None = None) -> dict:
+        if token == "MOVE":
+            return self._move(arm, args or {})
         if token == "HOME":
             q0 = self.q_cmd.clone()
             qh = self.robot.data.default_joint_pos[0]
@@ -857,13 +1093,14 @@ class XTrainerIsaacBackend:
                 self.q_cmd[g[0]], self.q_cmd[g[1]] = -a, a
                 self._quiet_step(40)
                 up = self.target[arm].clone()
-                up[2] = self.table_z + LOW_TRAVEL_M + 0.005  # travel height: the next goto may go anywhere
+                # travel height (the next goto may go anywhere), or 3 cm up when releasing on a tall stack
+                up[2] = max(float(up[2]) + 0.03, self.table_z + LOW_TRAVEL_M + 0.005)
                 self._ik_to(arm, up)
                 self.target[arm] = up
                 self._set_grip(arm, False, steps=40)
                 self.closed[arm], self.holding[arm] = False, False
                 self._dirty = True
-                return {"ok": True, "msg": "cube set down; gripper opened and backed up to 8 cm"}
+                return {"ok": True, "msg": f"cube set down; gripper opened and backed up to {(float(up[2]) - self.table_z) * 100:.0f} cm"}
             self._set_grip(arm, False, steps=80)
             self.closed[arm], self.holding[arm] = False, False
             self._dirty = True
@@ -903,7 +1140,38 @@ class XTrainerIsaacBackend:
         return {"ok": True, "msg": f"{arm} gripper at height {(float(self._tip(arm)[2]) - self.table_z) * 100:.0f} cm"}
 
     # -- observation -------------------------------------------------------------------
+    def _tower_height(self) -> tuple[int, list]:
+        """Cubes standing on each other: the tallest column of cubes on contiguous levels from the table.
+        Returns (height, the column's cube names from the bottom)."""
+        s = self.cube_size
+        pos = {n: self.env.scene[n].data.root_pos_w[0] - self.origin for n in self.parts if n != "ball"}
+        level = {}
+        for n, p in pos.items():
+            lv = (float(p[2]) - self.table_z - s / 2) / s
+            if abs(lv - round(lv)) < 0.3:
+                level[n] = round(lv)
+        best = []
+        for base in [n for n, lv in level.items() if lv == 0]:
+            col = [base]
+            while True:
+                nxt = [n for n, lv in level.items() if lv == len(col)
+                       and float(torch.linalg.norm(pos[n][:2] - pos[col[-1]][:2])) < 0.6 * s]
+                if not nxt:
+                    break
+                col.append(nxt[0])
+            if len(col) > len(best):
+                best = col
+        return len(best), best
+
     def progress(self) -> dict:
+        if self.tower_n:
+            h, _ = self._tower_height()
+            ok = h >= self.tower_n and not any(self.holding.values())
+            return {"tower": h, "tower_goal": self.tower_n, "total": len(self.parts), "success": ok,
+                    "chips": [["Tower height", f"{h} / {self.tower_n} cubes"]]}
+        if self.goal == "spell":
+            st = self._spell_status()
+            return {**st, "total": len(self.parts), "chips": [["Letter H", st["H"]], ["Letter i", st["i"]]]}
         if self.parts_mode == "hi":
             filled, _ = self._hi_cells_status()
             k = sum(filled)
@@ -951,6 +1219,8 @@ class XTrainerIsaacBackend:
             "wrist": {"left": _u8(pol["left_wrist"]), "right": _u8(pol["right_wrist"])},
             "markers": markers, "arms": arms, "progress": self.progress(),
         }
+        if self.goal == "spell":  # the shape to build, drawn in the right panel (not where or how big)
+            out["sketch"] = list(HI_PATTERN)
         if self.parts_mode == "hi" and not self.hi_free:
             filled, _ = self._hi_cells_status()
             h = self.cube_size / 2 + 0.006

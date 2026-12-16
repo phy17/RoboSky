@@ -49,6 +49,11 @@ PROTOCOL = "robosky-bridge/1"
 UNITS = ("MV_FWD", "MV_BACK", "MV_LEFT", "MV_RIGHT", "MV_UP", "MV_DOWN",
          "ROTATE_CCW", "ROTATE_CW", "GRASP", "RELEASE", "HOME")
 REQUIRED_UNITS = ("MV_FWD", "MV_BACK", "MV_LEFT", "MV_RIGHT", "MV_UP", "MV_DOWN", "GRASP", "RELEASE")
+# optional units that take arguments ({"unit": "MOVE", "arm": "arm", "args": {"dx": 0, "dy": 3, "dz": -4}});
+# a robot that lists one does that action itself, otherwise the cell builds it from the basic units
+# (see actions.json for each unit's arguments)
+PARAM_UNITS = ("MOVE", "ROTATE", "MOVE_TOOL", "GRIP", "WAIT", "PICK", "PLACE", "PRESS", "PULL_OPEN",
+               "POUR", "INSERT", "TURN", "WIPE", "PUSH_TO", "HANDOVER")
 
 
 # -- images on the wire ------------------------------------------------------------------
@@ -143,6 +148,7 @@ class BridgeServer:
             "arms": self.arm_names,
             "pointer": callable(getattr(b, "goto", None)),
             "units": list(getattr(b, "units", UNITS)),
+            "cameras": [c for c in getattr(b, "camera_names", ()) if c != "wrist"],
             "task": getattr(b, "task", ""),
             "howto": getattr(b, "howto", ""),
             "howto_examples": _plain(getattr(b, "howto_examples", [])),
@@ -152,15 +158,21 @@ class BridgeServer:
     def observe(self, quality: int | None = None) -> dict:
         obs = self.call(self.backend.observe)
         q = quality or self.jpeg_quality
-        out = {k: _plain(v) for k, v in obs.items() if k not in ("top", "wrist")}
+        out = {k: _plain(v) for k, v in obs.items() if k not in ("top", "wrist", "cameras")}
         out["top"] = encode_image(obs["top"], q)
         out["wrist"] = {a: encode_image(im, q) for a, im in (obs.get("wrist") or {}).items() if im is not None}
+        if obs.get("cameras"):
+            out["cameras"] = {c: encode_image(im, q) for c, im in obs["cameras"].items() if im is not None}
         out["t"] = round(time.time(), 3)
         return out
 
-    def act(self, unit: str, arm: str) -> dict:
+    def act(self, unit: str, arm: str, args: dict | None = None) -> dict:
         if arm not in self.arm_names:
             return {"ok": False, "msg": f"no arm named {arm!r} (arms: {', '.join(self.arm_names)})"}
+        if args:
+            if unit not in getattr(self.backend, "units", ()):
+                return {"ok": False, "msg": f"{unit} is not supported by this robot"}
+            return _result(self.call(self.backend.apply, unit, arm, dict(args)))
         return _result(self.call(self.backend.apply, unit, arm))
 
     def goto(self, arm: str, x: float, y: float) -> dict:
@@ -229,7 +241,10 @@ def _bridge_handler(br: BridgeServer):
             b = self._body()
             try:
                 if u.path == "/rbp/act":
-                    self._json(br.act(str(b.get("unit", "")), str(b.get("arm", br.arm_names[0]))))
+                    args = b.get("args")
+                    if args is not None and not isinstance(args, dict):
+                        raise ValueError("args must be an object")
+                    self._json(br.act(str(b.get("unit", "")), str(b.get("arm", br.arm_names[0])), args))
                 elif u.path == "/rbp/goto":
                     self._json(br.goto(str(b.get("arm", br.arm_names[0])), float(b["x"]), float(b["y"])))
                 elif u.path == "/rbp/reset":
@@ -284,6 +299,7 @@ class RemoteBackend:
         self.howto_examples = info.get("howto_examples", [])
         self.arm_names = tuple(info.get("arms") or ("left", "right"))[:2]
         self.units = tuple(info.get("units") or UNITS)
+        self.camera_names = tuple(info.get("cameras") or ())
         if info.get("pointer"):
             self.goto = self._goto
         if info.get("privileged"):
@@ -322,12 +338,17 @@ class RemoteBackend:
         obs = self._get("/rbp/observe")
         obs["top"] = decode_image(obs["top"])
         obs["wrist"] = {a: decode_image(im) for a, im in (obs.get("wrist") or {}).items()}
+        if obs.get("cameras"):
+            obs["cameras"] = {c: decode_image(im) for c, im in obs["cameras"].items()}
         return obs
 
-    def apply(self, unit: str, arm: str) -> dict:
+    def apply(self, unit: str, arm: str, args: dict | None = None) -> dict:
         if unit not in self.units:
             return {"ok": False, "msg": f"{unit} is not supported by this robot"}
-        return _result(self._post("/rbp/act", {"unit": unit, "arm": arm}))
+        body = {"unit": unit, "arm": arm}
+        if args:
+            body["args"] = args
+        return _result(self._post("/rbp/act", body))
 
     def _goto(self, arm: str, x: float, y: float) -> dict:
         return _result(self._post("/rbp/goto", {"arm": arm, "x": x, "y": y}))

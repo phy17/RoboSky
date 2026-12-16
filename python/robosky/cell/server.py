@@ -11,15 +11,17 @@
     GET  /api/screen.jpg   the current frame (1280 x 720 JPEG)
     GET  /api/version      {"version": n}  (cheap poll)
     GET  /api/state        status + privileged ground truth (for the oracle and logs)
-    GET  /api/keys         the key table
+    GET  /api/keys         the key table + this robot's action menu (actions.json)
     GET  /api/log?since=n  event log (keys, results, agent narration)
     POST /api/key          {"key": "w", "source": "agent"}   (also {"key": "goto(412,233)"})
-    POST /api/step         {"keys": "2 goto(412,233) f*10 g r*9", "source": "agent",
+    POST /api/step         {"keys": "2 goto(412,233) f*10 g r*9", "source": "agent",   (or "2 pick(412,233) place(130,452)")
                             "frame": {"w": 960, "q": 70}}   (optional: the new frame, base64,
                                                              in the reply - saves a round trip)
     POST /api/reset        {"seed": 3}
     POST /api/estop | /api/resume
     POST /api/say          {"text": "...", "source": "agent"}  (narration for viewers)
+    POST /api/perturb      {"part": "auto", "dx": 0, "dy": 10, "yaw": 30}  (a disturbance for recovery demos:
+                            push one part; only for backends with push_part, e.g. Isaac X-Trainer)
 
 Safety: an E-stop refuses every motion key until /api/resume. A key from a human viewer
 gives the human control for ``human_override_s`` seconds; agent keys are refused meanwhile
@@ -45,6 +47,7 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
+from . import actions as _actions
 from .keys import KEY_TABLE, POINTER_HELP, POINTER_RANGE, KeyParseError, compress_keys, goto_target, key_table_json, parse_key_sequence
 from .pages import AGENT_PAGE, VIEW_PAGE
 from .screen import compose_screen, encode_jpeg
@@ -56,9 +59,10 @@ POINTER_LEGEND = LEGEND + "   goto(x,y) / click: move the dot there"
 class CellRuntime:
     def __init__(self, backend, task: str | None = None, human_override_s: float = 3.0,
                  jpeg_quality: int = 82, trace_path: str | None = None, record_dir: str | None = None,
-                 screen_scale: float = 1.0):
+                 screen_scale: float = 1.0, show_progress: bool = True):
         self.backend = backend
         self.screen_scale = screen_scale  # 1.5 = draw the screen at 1920 x 1080 (sharper recordings)
+        self.show_progress = show_progress  # False: the screen shows no progress and no "Task done" (self-judged runs)
         self.task = task or getattr(backend, "task", "")
         self.human_override_s = human_override_s
         self.jpeg_quality = jpeg_quality
@@ -75,6 +79,18 @@ class CellRuntime:
         self.legend = POINTER_LEGEND if self.pointer else LEGEND
         if len(self.arm_names) == 1:  # one-arm robot: no arm selection, HOME moves that arm
             self.legend = self.legend.replace("1/2 select L/R arm   ", "").replace("move BOTH arms", "move the arm")
+        # actions beyond the keys (actions.py): the robot's own units, or built here from the keys
+        self.units = set(getattr(backend, "units", None) or _actions.BASIC_UNITS)
+        self.cameras = [c for c in getattr(backend, "camera_names", ()) if c != "wrist"]
+        self.available_actions = _actions.available(self.units, self.pointer, len(self.arm_names), self.cameras)
+        self.action_menu = _actions.menu(self.units, self.pointer, len(self.arm_names), self.cameras)
+        if "pick" in self.available_actions:  # keep the legend on one line: name the main actions only
+            self.legend = self.legend.replace("   goto(x,y) / click: move the dot there", "") + \
+                "   goto(x,y) pick(x,y) place(x,y) move(..) rotate(..) ..."
+        self.view = ("wrist",)  # what the right panel shows: the wrist camera, ("camera", name), ("zoom", x, y)
+        self._batch_human = False
+        self._unit_log: list | None = None  # the units run inside the current action, for per-unit metrics
+        self.held_offset: dict = {}  # per arm: fingertip height above the bottom of the part it picked (actions.py)
         # set from the HTTP thread the moment E-STOP is pressed, checked between the keys of
         # a running batch (the runtime thread is busy with that batch, so a queued command
         # alone would only take effect after it)
@@ -91,6 +107,8 @@ class CellRuntime:
         if record_dir:  # every rendered frame + its time, for scripts/make_video.py
             os.makedirs(record_dir, exist_ok=True)
             self._rec_index = open(os.path.join(record_dir, "frames.jsonl"), "a", encoding="utf-8")
+            if hasattr(backend, "frame_hook"):  # also a frame at every waypoint of a long move: smooth videos
+                backend.frame_hook = self._render
         self._render()
 
     # -- thread plumbing -------------------------------------------------------
@@ -146,10 +164,10 @@ class CellRuntime:
     def _render(self) -> None:
         obs = self.backend.observe()
         prog = obs.get("progress", {})
-        banner = "TASK DONE" if prog.get("success") else ("E-STOP" if self.estopped else "")
+        banner = "TASK DONE" if prog.get("success") and self.show_progress else ("E-STOP" if self.estopped else "")
         im = compose_screen(obs, task=self.task, active_arm=self.active_arm, step=self.step,
                             last_result=self.last_result, keys_legend=self.legend, banner=banner,
-                            rulers=self.pointer, scale=self.screen_scale)
+                            rulers=self.pointer, scale=self.screen_scale, view=self.view, show_progress=self.show_progress)
         frame = encode_jpeg(im, self.jpeg_quality)
         state = {
             "version": self.version + 1,
@@ -159,6 +177,7 @@ class CellRuntime:
             "backend": getattr(self.backend, "name", type(self.backend).__name__),
             "step": self.step,
             "active_arm": self.active_arm,
+            "view": list(self.view),
             "arms": obs.get("arms", {}),
             "progress": prog,
             "success": bool(prog.get("success")),
@@ -216,7 +235,51 @@ class CellRuntime:
             return "human_control"
         return None
 
+    def _unit(self, unit: str, args: dict | None = None, note: str = "") -> dict:
+        """One robot unit inside an action (actions.py): the same E-STOP / takeover checks as
+        between the keys of a batch, and a recorded frame per unit."""
+        if (why := self._interrupted(self._batch_human)):
+            return {"ok": False, "interrupt": why,
+                    "msg": "E-STOP pressed" if why == "estop" else "a human operator took control"}
+        t0, m0 = time.perf_counter(), self._motion()
+        res = self._unit_raw(unit, args)
+        if self._unit_log is not None:  # [unit, wall ms, simulated ms, fingertip path cm, ok | halt | refused]
+            m1 = self._motion()
+            flag = "refused" if not res.get("ok") else ("halt" if res.get("halt") else "ok")
+            self._unit_log.append([unit, round((time.perf_counter() - t0) * 1000, 1),
+                                   round((m1[0] - m0[0]) * 1000, 1) if m0 else None,
+                                   round(m1[1] - m0[1], 1) if m0 else None, flag])
+        if self.record_dir and res.get("ok"):
+            self.last_result = {"ok": True, "text": f"{note}: {unit} -> {res.get('msg', '')}"}
+            self._render()
+        return res
+
+    def _motion(self):
+        """(simulated seconds, total fingertip path cm) from a backend that keeps them, else None."""
+        fn = getattr(self.backend, "motion_stats", None)
+        if not callable(fn):
+            return None
+        m = fn()
+        return float(m.get("sim_s", 0.0)), float(sum((m.get("path_cm") or {}).values()))
+
+    def _unit_raw(self, unit: str, args: dict | None) -> dict:
+        if unit == "GOTO":
+            if not self.pointer:
+                return {"ok": False, "msg": "this cell has no pointer"}
+            res = self.backend.goto(self.active_arm, args["x"], args["y"])
+        elif unit not in self.units:
+            return {"ok": False, "msg": f"{unit} is not supported by this robot"}
+        elif args:  # a unit with arguments (MOVE, ROTATE, PICK, ...): only robots that list it get it
+            res = self.backend.apply(unit, self.active_arm, args)
+        else:
+            res = self.backend.apply(unit, self.active_arm)
+        return res
+
     def _apply_key(self, k: str) -> tuple[str, dict]:
+        if self.view[0] == "zoom" and not k.startswith(("zoom(", "look(")):
+            self.view = ("wrist",)  # a close-up shows one moment: the wrist camera returns at the next move
+        if "(" in k and goto_target(k) is None:  # an action call: pick(..), move(..), goto(x,y,h), ...
+            return k, _actions.execute(self, k)
         target = goto_target(k)
         if target is not None:
             label = f"GOTO({target[0]},{target[1]})"
@@ -242,18 +305,37 @@ class CellRuntime:
             return {"ok": False, "executed": [], "refused": refused}
         if is_human:
             self.human_until = time.time() + self.human_override_s
+        self._batch_human = is_human
         executed, msgs, ok, key_ms, stopped, halted = [], [], True, [], None, False
+        status, sim_ms, path_cm, units = [], [], [], []  # per key: ok | halt | refused | interrupted, robot metrics
         for i, k in enumerate(keys):
             if i and (refused := self._interrupted(is_human)):  # E-STOP / takeover mid-batch
                 ok, stopped = False, refused
                 msgs.append("STOPPED: " + ("E-STOP pressed" if refused == "estop" else "a human operator took control"))
                 break
             t_key = time.perf_counter()
+            m0 = self._motion()
+            self._unit_log = [] if "(" in k and goto_target(k) is None else None
             token, res = self._apply_key(k)
             key_ms.append(round((time.perf_counter() - t_key) * 1000, 1))
+            if m0:
+                m1 = self._motion()
+                sim_ms.append(round((m1[0] - m0[0]) * 1000, 1))
+                path_cm.append(round(m1[1] - m0[1], 1))
+            units.append(self._unit_log)
+            self._unit_log = None
+            status.append("interrupted" if res.get("interrupt") else "refused" if not res.get("ok")
+                          else "halt" if res.get("halt") else "ok")
+            if res.get("interrupt"):  # E-STOP / takeover inside an action
+                ok, stopped = False, res["interrupt"]
+                if res.get("units"):
+                    executed.append(token)
+                    self.step += res["units"]
+                msgs.append("STOPPED: " + res.get("msg", ""))
+                break
             if res.get("ok"):
                 executed.append(token)
-                self.step += 1
+                self.step += max(1, int(res.get("units", 1)))
                 msgs.append(res.get("msg", ""))
                 halted = bool(res.get("halt"))
                 if halted and i < len(keys) - 1:
@@ -273,7 +355,11 @@ class CellRuntime:
         self.last_result = {"ok": ok, "text": text}
         t_render = time.perf_counter()
         self._render()
-        timing = {"keys_ms": key_ms, "render_ms": round((time.perf_counter() - t_render) * 1000, 1)}
+        timing = {"keys_ms": key_ms, "render_ms": round((time.perf_counter() - t_render) * 1000, 1), "status": status}
+        if sim_ms:  # the robot's own time and travel per key (simulated s, fingertip cm), see motion_stats()
+            timing["sim_ms"], timing["path_cm"] = sim_ms, path_cm
+        if any(u is not None for u in units):  # per action: [unit, wall ms, sim ms, path cm, flag] of its units
+            timing["units"] = units
         self._log(source, "keys", text, keys=keys, executed=executed, ok=ok, step=self.step, timing=timing)
         out = {"ok": ok, "executed": executed, "messages": msgs, "result_line": text, "timing": timing}
         if stopped:
@@ -282,9 +368,27 @@ class CellRuntime:
             out["halt"] = True
         return out
 
+    def _do_perturb(self, part, dx: float, dy: float, yaw: float, source: str) -> dict:
+        fn = getattr(self.backend, "push_part", None)
+        if not callable(fn):
+            return {"ok": False, "msg": "this robot cannot be disturbed from the cell"}
+        gen = fn(part, dx, dy, yaw)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as e:
+                res = dict(e.value or {"ok": False, "msg": "no result"})
+                break
+            if self.record_dir:  # the push shows in the recording as it happens
+                self._render()
+        self._render()
+        self._log(source, "perturb", res.get("msg", ""), part=res.get("part"), dx=dx, dy=dy, yaw=yaw, ok=bool(res.get("ok")))
+        return res
+
     def _do_reset(self, seed) -> dict:
         self.backend.reset(seed)
         self.active_arm, self.step, self.estopped = self.arm_names[0], 0, False
+        self.view = ("wrist",)
         self.human_until = 0.0
         self.episode_started = time.time()
         self.last_result = {"ok": True, "text": f"episode reset (seed {seed})"}
@@ -313,7 +417,9 @@ class CellRuntime:
         if str(source).startswith("human"):
             # the operator reached for the keyboard: a running agent batch stops at its next key
             self.human_until = max(self.human_until, time.time() + self.human_override_s)
-        res = self.call(self._do_keys, parsed, source)
+        # a batch of skills on a slow robot (or while recording at 1080p) can run for minutes: wait for it, since
+        # replying early would tell the agent "failed" while the robot is still moving
+        res = self.call(self._do_keys, parsed, source, timeout=900.0)
         with self._lock:
             st = self._state
             res["version"] = self.version
@@ -332,6 +438,10 @@ class CellRuntime:
         if on:
             self._abort.set()  # immediately, even while a batch is running
         return self.call(self._do_estop, on, source)
+
+    def perturb(self, part="auto", dx: float = 0.0, dy: float = 10.0, yaw: float = 30.0, source: str = "human") -> dict:
+        """A disturbance (recovery demos): push one part; the agent is not told, it has to notice."""
+        return self.call(self._do_perturb, part, float(dx), float(dy), float(yaw), source)
 
     def say(self, text: str, source: str = "agent") -> None:
         self._log(source, "say", str(text)[:500])
@@ -389,7 +499,8 @@ def _handler(rt: CellRuntime):
                     self._json(rt.state(privileged=q.get("privileged", ["1"])[0] != "0"))
                 elif u.path == "/api/keys":
                     self._json({"keys": key_table_json(), "legend": rt.legend,
-                                "pointer": {"syntax": "goto(x,y)", "range": POINTER_RANGE, "help": POINTER_HELP} if rt.pointer else None})
+                                "pointer": {"syntax": "goto(x,y)", "range": POINTER_RANGE, "help": POINTER_HELP} if rt.pointer else None,
+                                "actions": rt.action_menu, "arms": list(rt.arm_names)})
                 elif u.path == "/api/log":
                     self._json({"events": rt.events_since(int(q.get("since", ["0"])[0] or 0))})
                 else:
@@ -416,6 +527,9 @@ def _handler(rt: CellRuntime):
                 elif u.path == "/api/say":
                     rt.say(body.get("text", ""), src)
                     self._json({"ok": True})
+                elif u.path == "/api/perturb":
+                    self._json(rt.perturb(body.get("part", "auto"), body.get("dx", 0.0), body.get("dy", 10.0),
+                                          body.get("yaw", 30.0), src))
                 else:
                     self._json({"error": "not found"}, 404)
             except KeyParseError as e:

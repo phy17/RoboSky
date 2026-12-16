@@ -176,23 +176,43 @@ def _rulers(im: Image.Image, s: float = 1.0) -> None:
 
 
 def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_result: dict,
-                   keys_legend: str, banner: str = "", rulers: bool = False, scale: float = 1.0) -> Image.Image:
+                   keys_legend: str, banner: str = "", rulers: bool = False, scale: float = 1.0,
+                   view: tuple = ("wrist",), show_progress: bool = True) -> Image.Image:
     """Build the 1280 x 720 cell screen from a backend observation.
 
     ``rulers=True`` (cells with the goto pointer) adds the 0..1000 rulers and grid to the TOP
     camera and shows each arm's dot position in those units in the status chips.
     ``scale`` draws the same layout ``scale`` times larger (1.5 = 1920 x 1080, for recordings).
+    ``view`` picks the right panel: the active arm's wrist camera (default), ``("camera", name)``
+    for another camera in ``obs["cameras"]``, or ``("zoom", x, y)`` for a 3x close-up of the TOP
+    camera around ruler point (x, y).
     """
     global _SCALE
     _SCALE = float(scale)
     try:
         return _compose(obs, task=task, active_arm=active_arm, step=step, last_result=last_result,
-                        keys_legend=keys_legend, banner=banner, rulers=rulers, s=float(scale))
+                        keys_legend=keys_legend, banner=banner, rulers=rulers, s=float(scale), view=tuple(view or ("wrist",)),
+                        show_progress=show_progress)
     finally:
         _SCALE = 1.0
 
 
-def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, rulers, s):
+def _zoom_crop(top, x: float, y: float, pw: int, ph: int, factor: float = 3.0):
+    """Crop of the top image around ruler point (x, y), 1/factor of its width, with the panel's
+    aspect ratio; returns (image, (x_lo, x_hi, y_lo, y_hi) in ruler units)."""
+    arr = np.asarray(top)
+    th, tw = arr.shape[:2]
+    cw = tw / factor
+    ch = min(th, cw * ph / pw)
+    cx, cy = x / 1000 * tw, y / 1000 * th
+    l = min(max(0.0, cx - cw / 2), tw - cw)
+    t = min(max(0.0, cy - ch / 2), th - ch)
+    crop = Image.fromarray(arr[int(t):int(t + ch), int(l):int(l + cw)])
+    span = (round(l / tw * 1000), round((l + cw) / tw * 1000), round(t / th * 1000), round((t + ch) / th * 1000))
+    return crop, span
+
+
+def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, rulers, s, view=("wrist",), show_progress=True):
     im = Image.new("RGB", (round(SCREEN_W * s), round(SCREEN_H * s)), (22, 24, 29))
     d = _Scaled(ImageDraw.Draw(im), s)
 
@@ -265,15 +285,29 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
         title += "   goto(x,y): rulers 0-1000"
     d.text((x0 + 8, y0 + 6), title, font=font(14, bold=True), fill=(250, 250, 250), stroke_width=2, stroke_fill=(0, 0, 0))
 
-    # wrist camera of the active arm
+    # right panel: the wrist camera of the active arm, another camera, or a close-up (view)
     wx0, wy0, wx1, wy1 = WRIST_BOX
-    wrist = obs.get("wrist", {}).get(active_arm)
-    if wrist is not None:
-        im.paste(_fit(wrist, round((wx1 - wx0) * s), round((wy1 - wy0) * s)), _box((wx0, wy0), s))
+    pw, ph = round((wx1 - wx0) * s), round((wy1 - wy0) * s)
     col = _arm_color(active_arm, arm_names)
+    panel, label, span = obs.get("wrist", {}).get(active_arm), f"WRIST CAMERA - {active_arm.upper()} arm (active)", None
+    if view[0] == "camera" and (obs.get("cameras") or {}).get(view[1]) is not None:
+        panel, label, col = obs["cameras"][view[1]], f"{view[1].upper()} CAMERA   (look(wrist) to go back)", (235, 235, 240)
+    elif view[0] == "zoom":
+        panel, span = _zoom_crop(top, view[1], view[2], pw, ph)
+        label, col = f"ZOOM 3x at ({view[1]},{view[2]})   (wrist camera returns at the next move)", (235, 235, 240)
+    if panel is not None:
+        im.paste(_fit(panel, pw, ph), _box((wx0, wy0), s))
+    if span:  # ruler readings along the close-up's edges, so positions can be read off it too
+        xl, xh, yl, yh = span
+        for k in range(5):
+            fx = k / 4
+            d.text((wx0 + 4 + fx * (wx1 - wx0 - 40), wy1 - 20), str(round(xl + fx * (xh - xl))), font=font(12, bold=True),
+                   fill=(255, 235, 120), stroke_width=2, stroke_fill=(0, 0, 0))
+            d.text((wx1 - 36, wy0 + 28 + fx * (wy1 - wy0 - 72)), str(round(yl + fx * (yh - yl))), font=font(12, bold=True),
+                   fill=(255, 235, 120), stroke_width=2, stroke_fill=(0, 0, 0))
     d.rectangle([wx0, wy0, wx1 - 1, wy1 - 1], outline=col, width=3)
-    d.text((wx0 + 10, wy0 + 6), f"WRIST CAMERA - {active_arm.upper()} arm (active)", font=font(14, bold=True),
-           fill=col, stroke_width=2, stroke_fill=(0, 0, 0))
+    d.text((wx0 + 10, wy0 + 6), label, font=font(14, bold=True), fill=col, stroke_width=2, stroke_fill=(0, 0, 0))
+    col = _arm_color(active_arm, arm_names)
 
     # status chips
     arms = obs.get("arms", {})
@@ -292,7 +326,9 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
         else:
             _chip(d, 1042, yy, f"{name.upper()} height", f"{a.get('z_cm', 0):.0f} cm", acol)
     yy = cy + 38 * 3
-    if prog.get("chips"):  # a bridge's own progress readouts: [[label, value], ...] (up to 2)
+    if not show_progress:  # self-judged runs: no progress and no "Task done" verdict on the screen
+        pass
+    elif prog.get("chips"):  # a bridge's own progress readouts: [[label, value], ...] (up to 2)
         chips = [c for c in prog["chips"] if isinstance(c, (list, tuple)) and len(c) == 2][:2]
         for k, (label, value) in enumerate(chips):
             _chip(d, 806 + 236 * k, yy, str(label)[:22], str(value)[:14], (255, 190, 90), width=464 if len(chips) == 1 else 228)
@@ -303,7 +339,10 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
         _chip(d, 1042, yy, "In RED box", f"{prog.get('in_red_box', 0)}", (255, 130, 120))
     yy += 38
     done = bool(prog.get("success"))
-    _chip(d, 806, yy, "Task done", "YES" if done else "no", (110, 220, 140) if done else (200, 204, 212), width=464)
+    if show_progress:
+        _chip(d, 806, yy, "Task done", "YES" if done else "no", (110, 220, 140) if done else (200, 204, 212), width=464)
+    if obs.get("sketch"):
+        _sketch(d, 806, (yy + 38) if show_progress else cy + 38 * 3, 1270, TOP_BOX[3] - 6, obs["sketch"])
 
     # result line + key legend
     by = TOP_BOX[3]
@@ -318,6 +357,30 @@ def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, r
             "One key = one step. Read LAST KEYS and Steps after every action. Use the wrist camera to centre the gripper over a part before lowering.")
     d.text((12, by + 58), hint, font=font(13), fill=(140, 146, 158))
     return im
+
+
+def _sketch(d, x0: float, y0: float, x1: float, y1: float, pattern) -> None:
+    """A goal sketch: the SHAPE to build ("X" = a cube, "O" = the ball, "." = empty), not where or how big."""
+    if y1 - y0 < 50:
+        return
+    d.rounded_rectangle([x0, y0, x1, y1], radius=7, fill=(36, 39, 46), outline=(70, 74, 84))
+    d.text((x0 + 9, y0 + 7), "SKETCH", font=font(14, bold=True), fill=(255, 190, 90))
+    for k, line in enumerate(("square = one cube, dot = the ball", "shape only: where on the table", "and how big is up to you")):
+        d.text((x0 + 9, y0 + 28 + 18 * k), line, font=font(13), fill=(170, 176, 188))
+    rows, cols = len(pattern), max(len(r) for r in pattern)
+    ax0, ax1, ay0, ay1 = x0 + 250, x1 - 12, y0 + 8, y1 - 8
+    pitch = min((ax1 - ax0) / cols, (ay1 - ay0) / (rows + 0.3))
+    size = pitch * 0.8
+    ox = ax0 + ((ax1 - ax0) - pitch * cols) / 2
+    oy = ay0 + ((ay1 - ay0) - pitch * rows) / 2
+    for r, line in enumerate(pattern):
+        for c, ch in enumerate(line):
+            px, py = ox + c * pitch + (pitch - size) / 2, oy + r * pitch + (pitch - size) / 2
+            if ch == "X":
+                d.rectangle([px, py, px + size, py + size], fill=(255, 160, 40), outline=(150, 85, 15), width=1)
+            elif ch == "O":
+                rr, mx, my = size * 0.45, px + size / 2, py + size / 2 - pitch * 0.2
+                d.ellipse([mx - rr, my - rr, mx + rr, my + rr], fill=(255, 160, 40), outline=(150, 85, 15), width=1)
 
 
 def encode_jpeg(im: Image.Image, quality: int = 82) -> bytes:

@@ -9,11 +9,13 @@
 [![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
-[![gpt-6.1-terra spells "Hi" with two X-Trainer arms in Isaac Lab, looking only at the cell screen](demo/isaac_Hi_ball_gpt61terra_preview.webp)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4)
+[![gpt-6.1-terra spells "Hi" with two X-Trainer arms in Isaac Lab from a shape sketch, with no marks on the table, and decides by itself when it is done](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_preview.webp)](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4)
 
-**`gpt-6.1-terra` spells "Hi" with the two X-Trainer arms in Isaac Lab, seeing only this screen**: 9 cubes, and
-a ball for the dot of the i, all 10 placed in 13 replies (163.5 s, shown at 4x).
-[1080p MP4 (49 s, 14 MB)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4) · [how it was run](#hi-two-arms-spell-hi-the-video-at-the-top)
+**`gpt-6.1-terra` spells "Hi" with the two X-Trainer arms in Isaac Lab from a shape sketch only**: no marks on the
+table, no progress and no "done" on the screen. The model chose where and how big, handed the cubes its right arm
+could not reach to the left arm through the middle of the table, and said "done" by itself after 14 replies
+(494 s, shown at 4x); the cell's hidden check agreed. This is 1 of 3 runs with the sketch (table below).
+[1080p MP4 (128 s, 11 MB)](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4) · [tower knocked over halfway, rebuilt (47 s, 3 MB)](demo/isaac_tower3_knocked_gpt61terra_x2_1080p.mp4)
 
 OpenAI's Skydive and its open-source counterpart Opensky showed that a general multimodal model can
 drive a computer in real time if the loop is short: look at the screen, decide, press, look again.
@@ -39,7 +41,47 @@ flowchart LR
 
 A general multimodal model (`gpt-6.1-terra`) receives only the rendered cell screenshot and replies with key batches—no robot fine-tuning, no privileged coordinates.
 
-### Hi: two arms spell "Hi" (the video at the top)
+### Hi from a sketch, no marks: the model decides when it is done (the video at the top)
+
+`--goal spell --hide_progress` on the Hi scene: nothing is drawn on the table, and the screen shows no progress and
+no "Task done". The right panel shows a **SKETCH** of the word (each square one cube, the dot the ball): the shape,
+not where or how big. The how-to gives facts about the robot: where each arm can set a part down (measured on a
+grid of points), what the homed arms hide, that two touching parts cannot be grasped again, and to keep the
+sketch's proportions. With `--self-judge` the model's own `done` ends the run. The cell's check (each letter fitted
+on its own, anywhere, at 0.8–2.2x the sketch; the i right of the H; bottoms level) is never shown to the model and
+only logged, after every turn, for evaluation.
+
+| Run | Added to what the model gets | Result (cell's hidden check) | Replies | Wall time | What happened |
+| --- | --- | --- | :---: | :---: | --- |
+| 1 | task line, no sketch | said done, **wrong** | 19 | 574 s | a big H, but the i's dot sat on its stem; built where the homed arms hide it |
+| 2 | what the homed arms hide | stalled | 10 | 290 s | kept placing cubes where neither arm reaches |
+| 3 | sketch, reach of each arm | turn limit (30) | 30 | 788 s | H and i were there after 11 replies; a cube under an arm's dot looked missing, the fix pressed two cubes together and they could not be grasped again |
+| 4 | hidden dots, touching parts | said done, **wrong** (H 5/7, i 2/3) | 12 | 311 s | the H's legs too far apart, its bar not in the middle |
+| **5** (video) | keep the proportions, plan all 10 points | **said done, right** (H 7/7, i 3/3) | 14 | 494 s | the right arm handed 3 cubes to the left arm through the middle of the table; "done" came right when the check passed |
+
+The how-to grew after every failure, so run 5 is the first run of the final setup, not a success rate.
+
+```bash
+EXTRA="--parts_mode hi --goal spell --hide_progress" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0
+node scripts/screen_agent.js --cell http://127.0.0.1:8780 --provider openai --model gpt-6.1-terra --fast --self-judge
+```
+
+### Tower of 3, knocked over halfway
+
+`--goal tower3` on the same scene: stack 3 of the cubes. When the tower was 2 high, a script pushed its top cube off
+(`POST /api/perturb`, 11 cm sideways, turned 35°); the model was not told. It found the cube on the table, picked it
+up and finished the tower: 3 replies, one `stack(...)` each, 82.8 s while rendering a 1080p frame at every waypoint
+(38.9 s in a first take that rendered fewer frames). Both takes succeeded. Here the screen still shows the
+"Tower height" chip, so the model could also read the drop there.
+[1080p MP4 at 2x (47 s, 3 MB)](demo/isaac_tower3_knocked_gpt61terra_x2_1080p.mp4)
+
+```bash
+EXTRA="--parts_mode hi --goal tower3" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0
+# once the tower is 2 high:
+curl -X POST -d '{"part": "auto", "dx": 11, "dy": -2, "yaw": 35}' http://127.0.0.1:8780/api/perturb
+```
+
+### Hi on marks: two arms spell "Hi"
 
 A scene made for this demo (`--parts_mode hi`): white marks on the table spell "Hi", 9 squares plus a circle for
 the dot of the i. Nine orange cubes and one ball lie beside them, each on the side of the arm that can reach its
@@ -182,6 +224,10 @@ node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 3 --no
 | Cell server, key protocol, screen, viewer, E-stop and human takeover | working, unit-tested; E-stop / takeover now preempt a running batch |
 | Pointer `goto(x,y)` with on-screen rulers, one-reply pick and place, stop on a missed grasp | sim: working; **`gpt-6.1-terra` 5/5 seeds in 6 turns, 18.5 s mean**; also driven through real Chrome clicks; Isaac (2 cubes): **6 / 7 episodes 2/2 in 2–4 turns, 18.8–37.7 s** with `gpt-6.1-terra` (camera unprojection + IK waypoints) |
 | `--fast` (keys-first streamed replies, keys pressed before the reply ends) | working with OpenAI; keys start about 0.5 s before the reply ends |
+| Actions beyond keys: motions, views, skills (`actions.json`), chosen by the model | Isaac Task 1: **`gpt-6.1-terra` 5/5 seeds in 1 reply** (keys + goto, same session: 3/5, 2 replies), but 23.0 s vs 17.0 s per episode; Hi: 10/10 in 14 replies, 150.8 s |
+| Self-judged tasks (`--hide_progress` on the cell, `--self-judge` on the agent; a goal SKETCH on the screen) | Hi from a sketch: the last of 3 runs right and stopped by itself, the 2 before it said done too early or ran out of turns |
+| Disturbances (`POST /api/perturb`: push a part, as a person would) | tower of 3, top cube knocked off at height 2: 2/2 rebuilt |
+| Action-efficiency metrics (`scripts/action_metrics.py`: simulated time per part, wasted attempts apart) | Isaac Task 1: 22.5 s per part with skills (was 32.2 s), 0 s wasted |
 | Zero-GPU Task 1 sorting sim (3 clean + 3 dirty parts, blue and red box, two arms) | working; **6/6** with `gpt-6.1-terra` and 5/5 seeds with oracle |
 | Screen agent: HTTP screen (default) and its own Chrome screen via DevTools (no npm deps) | working, tested end to end with oracle and live `gpt-6.1-terra` |
 | Model providers: OpenAI, DashScope (Qwen), OpenRouter, Gemini, OpenAI-compatible local server | tested live with OpenAI (`gpt-6.1-terra` & `gpt-realtime-2.1`) and unit-tested with mocks |
@@ -196,7 +242,7 @@ node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 3 --no
 git clone https://github.com/phy17/RoboSky.git && cd RoboSky
 pip install numpy pillow scipy          # Node >= 20 needs no packages
 
-npm run test:py && npm test             # 29 Python + 20 Node tests, includes full oracle runs
+npm run test:py && npm test             # 55 Python + 24 Node tests, includes full oracle runs
 
 python3 scripts/run_cell.py --port 8780 # the cell: http://127.0.0.1:8780/view to watch
 ```
@@ -222,6 +268,65 @@ node scripts/screen_agent.js --provider local --api-url http://127.0.0.1:8000/v1
 Each run writes `runs/<time>_<policy>/trace.jsonl` (per turn: capture, model and press latency,
 keys, the model's one-line reasoning, the cell's result) and `summary.json`; `--save-frames` also
 keeps every screenshot the model saw.
+
+## Actions: from single keys to whole skills, the model chooses
+
+Besides the keys and `goto`, the model can write **parameterised motions, view changes and skills**, and mix
+them freely in one reply. The menu comes from the connected robot, so the model only sees what that robot can do:
+
+| Level | Actions |
+| --- | --- |
+| keys (fine corrections) | `w a s d r f q e g o h 1 2`, `goto(x,y)` |
+| motions | `move(dx,dy,dz)` `rotate(yaw,pitch,roll)` `goto(x,y,h)` `push(d)` `pull(d)` `grip(w)` `wait(s)` |
+| views | `look(camera)` `zoom(x,y)` (3x close-up of the top camera, with ruler readings) |
+| skills | `pick(x,y)` `place(x,y)` `pick_place` `stack` `press` `pull_open` `pour` `insert` `turn` `wipe` `push_to` `handover` |
+
+- One catalog ([`python/robosky/cell/actions.json`](python/robosky/cell/actions.json)) is shared by the cell
+  (Python) and the agent (Node); a test checks that both parse 20 sample batches identically.
+- A robot can do an action itself (it lists the unit, e.g. `MOVE` or `PICK`, over the bridge). Otherwise the cell
+  **builds** it from the basic keys, e.g. `pick` = goto + lower until the table + grasp + lift. A built skill
+  still stops at the first surprise (missed grasp, refused move, E-STOP, human takeover) and says where.
+- Actions that need the robot's own controller (`turn`, `wipe`, `push_to`, `handover`, `wait`, and pitch or roll
+  in `rotate`) are offered only by robots that implement them.
+- `--actions all|motion|keys` sets how much of the menu the model sees (`keys` = the v0.3 prompt, for ablations).
+
+Isaac Lab X-Trainer (PhysX physics), one session, Task 1 (2 cubes) on seeds 0–4, `gpt-6.1-terra --fast`:
+
+| Menu shown to the model | Success | Replies (successful episodes) | Mean wall time (successful) |
+| --- | :---: | :---: | :---: |
+| keys + `goto` (`--actions keys`) | 3/5 | 2 | 17.0 s |
+| everything (`--actions all`) | 5/5 | **1** | 23.0 s |
+
+- With the full menu every episode took **one reply**, e.g. `1 pick_place(457,650,340,430) h 2 pick_place(636,740,600,430)`.
+- It is slower per episode: the skill lowers each cube into its box and lifts back, where the key recipe dropped it from
+  carrying height. On Isaac the robot, not the model, is the bottleneck (robot 14–27 s vs model about 3.3 s per episode).
+- Both failures of the key version are the same two cubes (seeds 1 and 4) slipping out on the lift. A probe showed
+  that these grasps are marginal (whether they hold depends on details of the lift motion), so 5/5 vs 3/5 is not
+  evidence that skills grasp better.
+- Hi scene (9 cubes + a ball): 10/10 in 14 replies, 150.8 s, against 13 replies and 163.5 s with keys earlier the same
+  day; the model still placed one part per reply.
+
+**Action efficiency** (`scripts/action_metrics.py`). Wall time on a shared server measures the computer, so the Isaac
+backend also counts simulated time and fingertip path, and the agent trace keeps them per unit, also inside skills.
+Each part handled is split into reach + grasp (up to a grasp that holds) and carry + place (up to the release);
+failed attempts (missed grasps, slips, refused moves) are counted apart as wasted. Task 1, seeds 0–4, simulated
+seconds, medians per part:
+
+| | reach + grasp | carry + place | per part | wasted per episode | replies | model time per episode | success |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| skills, before | 6.6 | 24.5 | 32.2 | 10.7 s | 1 | 4.1 s | 5/5 |
+| skills, now | 5.2 | 17.9 | **22.5** | **0** | 1 | 3.5 s | 5/5 |
+| keys + `goto` | 4.9 | 16.1 | 21.4 | 16.9 s | 5.2 | 14.3 s | 3/5 |
+
+- "Before", `place` lowered the cube into the box until the move was refused (pressing on the box floor). Now a
+  lowering stops at contact, and `place(x,y,h)` releases at h cm above a surface, e.g. `place(868,452,10)` drops
+  into a bin from 10 cm.
+- The IK stops iterating once the arm has stalled within 1.2 cm of its target (lifting while holding: median 1000 → 608 ms).
+- Carrying is still the slow part (a loaded `goto` takes about 10 s simulated); a smooth trajectory controller is next.
+
+```bash
+python3 scripts/action_metrics.py --group skills='runs/<skills run>_seed*' --group keys='runs/<keys run>_seed*'
+```
 
 ## Connect any robot: the bridge protocol (RBP/1)
 
@@ -270,7 +375,8 @@ longer than 6 cm is refused while the fingertips are below 8 cm (it would sweep 
 
 **HTTP.** `GET /api/screen.jpg`, `POST /api/step {"keys": "2 goto(612,548) f*10 g", "frame": {"w": 960}}` (with
 `frame`, the reply carries the new screen as base64 plus `success` and `progress`), `GET /api/state`, `GET /api/keys`
-(says whether the cell has the pointer), `POST /api/estop`, `/agent` (the agent's own page), `/view` (watchers;
+(says whether the cell has the pointer), `POST /api/estop`, `POST /api/perturb {"part": "auto", "dx": 0, "dy": 10, "yaw": 30}`
+(push a part as a person would; Isaac backend), `/agent` (the agent's own page), `/view` (watchers;
 `?control=1` to take over with keys and clicks). The server binds to 127.0.0.1 and has no authentication: reach a
 remote cell through an SSH tunnel.
 
@@ -285,7 +391,8 @@ Per turn: capture the screen, make **one** model call with the screenshot and a 
 validate the keys, press them, read the result. From Opensky: thinking switched off where the
 provider allows it, small JSON replies, a fresh screenshot after every batch, cancellation by epoch.
 Added for robots: the "screen did not change" and oscillation warnings fed back to the model, a stop
-after repeated refusals, and a "done" claim is checked against the cell. Added for speed (v0.3): the
+after repeated refusals, and a "done" claim is checked against the cell (with `--self-judge` the model's
+"done" ends the run instead, and the cell's check is only logged, after every turn, as `cell_progress`). Added for speed (v0.3): the
 pointer and 32-action batches, the frame and success flag in the step reply (no extra capture or state
 call), and with `--fast` streamed keys-first replies whose keys are pressed as soon as they are complete
 (the trace records `act_ms`, turn start to first key, and `keys_ms`, when the keys were complete).
@@ -311,12 +418,12 @@ ssh -L 8780:127.0.0.1:8780 <gpu-host>                # then open http://127.0.0.
 ## Repository layout
 
 ```text
-python/robosky/cell/      keys.py, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py, bridge.py (RBP/1)
+python/robosky/cell/      keys.py, actions.json + actions.py (motions, views, skills), sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py, bridge.py (RBP/1)
 python/robosky/           probe.py, rgb_perception.py, sweep_planner.py (support-aware retry tools)
 src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
                           stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
 backend/                  xtrainer_cell_server.py (Isaac Lab), mock_robot_server.py (2x2 retry mock)
-scripts/                  run_cell.py, run_bridge.py, check_bridge.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+scripts/                  run_cell.py, run_bridge.py, check_bridge.py, screen_agent.js, bench_sim.js, action_metrics.py, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
 docs/                     PROTOCOL.md, PROTOCOL_CN.md (RoboSky Bridge Protocol)
 demo/                     recorded Isaac Lab & zero-GPU sorting videos + animated README previews
 prompts/                  opensky_cell_operator.md (drive the cell with the Opensky desktop app)

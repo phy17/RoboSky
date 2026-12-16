@@ -28,6 +28,9 @@ parser.add_argument("--parts_mode", choices=["cubes", "nova", "hi"], default="cu
                     help="cubes: one white + one black cube; nova: the six bowl parts; hi: spell HI with 10 cubes")
 parser.add_argument("--hi_free", action="store_true", help="hi scene without the target squares: the agent lays out the word itself")
 parser.add_argument("--hi_word", choices=["Hi", "HI"], default="Hi", help="Hi: i = 2 cubes + a ball as its dot; HI: all cubes")
+parser.add_argument("--goal", default="", help="tower3 (or towerN): stack N cubes; spell: spell Hi with no marks and no layout hints")
+parser.add_argument("--hide_progress", action="store_true",
+                    help="no progress chips and no 'Task done' on the screen: the agent judges completion itself (--self-judge)")
 parser.add_argument("--cam_scale", type=float, default=1.0, help="camera resolution multiplier (2 = 1280x960; for recordings)")
 parser.add_argument("--screen_scale", type=float, default=1.0, help="draw the cell screen this much larger (1.5 = 1920x1080)")
 parser.add_argument("--jpeg_quality", type=int, default=82, help="JPEG quality of the screen frames (and recordings)")
@@ -50,7 +53,7 @@ def main() -> None:
     backend = XTrainerIsaacBackend(device=args.device, seed=args.seed, orient=args.orient,
                                    arm_gain=args.arm_gain, grip_stiffness=args.grip_stiffness,
                                    parts_mode=args.parts_mode, hi_free=args.hi_free, hi_word=args.hi_word,
-                                   cam_scale=args.cam_scale)
+                                   cam_scale=args.cam_scale, goal=args.goal)
     if args.bridge:  # the robot only (RBP/1); screen, keys and safety run in a cell elsewhere
         rt = BridgeServer(backend, jpeg_quality=args.jpeg_quality)
         httpd = serve_bridge(rt, args.host, args.port)
@@ -58,7 +61,8 @@ def main() -> None:
         print(f"[robosky-bridge] xtrainer task1 (RBP/1) on http://{host}:{port}/rbp/info", flush=True)
     else:
         rt = CellRuntime(backend, trace_path=args.trace or None, record_dir=args.record_dir or None,
-                         screen_scale=args.screen_scale, jpeg_quality=args.jpeg_quality)
+                         screen_scale=args.screen_scale, jpeg_quality=args.jpeg_quality,
+                         show_progress=not args.hide_progress)
         httpd = serve(rt, args.host, args.port)
         host, port = httpd.server_address[:2]
         print(f"[robosky-cell] xtrainer task1 on http://{host}:{port}  (agent screen: /agent, viewer: /view)", flush=True)

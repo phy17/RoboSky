@@ -18,7 +18,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
 
-from robosky.cell.bridge import PROTOCOL, REQUIRED_UNITS, UNITS, decode_image  # noqa: E402
+from robosky.cell.bridge import PARAM_UNITS, PROTOCOL, REQUIRED_UNITS, UNITS, decode_image  # noqa: E402
 
 
 class Checker:
@@ -73,12 +73,23 @@ class Checker:
         for k in ("task", "pointer", "privileged"):
             if k not in info:
                 self.add("WARN", f"info.{k}", "missing (defaults apply)")
+        unknown = [u for u in units if u not in UNITS and u not in PARAM_UNITS]
+        if unknown:
+            self.add("WARN", "info.units", f"unknown unit names {unknown} (the cell never sends them)")
+        native = [u for u in units if u in PARAM_UNITS]
+        if native:  # not pressed here: they may move the robot a lot (PICK, POUR, ...); the cell sends their args
+            self.add("PASS", "units with arguments", f"the robot does these itself: {', '.join(native)}")
+        cameras = info.get("cameras") or []
         arm = arms[0]
 
         code, res = self.req("/rbp/reset", {"seed": 0})
         self.add("PASS" if code == 200 and res.get("ok") else "FAIL", "POST /rbp/reset", str(res)[:100])
 
         obs0 = self.observe(arms, "GET /rbp/observe")
+        if cameras:
+            got = set(((obs0 or {}).get("cameras") or {}))
+            self.add("PASS" if set(cameras) <= got else "FAIL", "extra cameras",
+                     f"info.cameras {cameras}, observe.cameras {sorted(got)}")
         for unit in [u for u in REQUIRED_UNITS if u in units] + [u for u in ("HOME", "ROTATE_CCW", "ROTATE_CW") if u in units]:
             code, res = self.req("/rbp/act", {"unit": unit, "arm": arm})
             self.result_ok(f"act {unit}", code, res)
@@ -92,6 +103,10 @@ class Checker:
         self.result_ok("act unknown unit is refused", code, res, expect_ok=False)
         code, res = self.req("/rbp/act", {"unit": "MV_UP", "arm": "no_such_arm"})
         self.result_ok("act on unknown arm is refused", code, res, expect_ok=False)
+        unlisted = next((u for u in PARAM_UNITS if u not in units), None)
+        if unlisted:
+            code, res = self.req("/rbp/act", {"unit": unlisted, "arm": arm, "args": {"x": 500, "y": 500}})
+            self.result_ok(f"act {unlisted} (not listed) is refused", code, res, expect_ok=False)
 
         if info.get("pointer"):
             code, res = self.req("/rbp/goto", {"arm": arm, "x": 500, "y": 600})

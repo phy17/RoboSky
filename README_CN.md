@@ -9,11 +9,12 @@
 [![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
-[![gpt-6.1-terra 只看工位屏幕，在 Isaac Lab 里用 X-Trainer 两只机械臂拼出 Hi](demo/isaac_Hi_ball_gpt61terra_preview.webp)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4)
+[![gpt-6.1-terra 只看一张形状示意图，桌上没有任何标记，在 Isaac Lab 里用 X-Trainer 两只机械臂拼出 Hi，并自己判断完成](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_preview.webp)](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4)
 
-**`gpt-6.1-terra` 只看这块屏幕，用 Isaac Lab 里 X-Trainer 的两只机械臂拼出 "Hi"**：9 个方块，外加一个球当 i 上面的点，
-13 次回复全部 10 个放到位（163.5 秒，视频 4 倍速）。
-[1080p MP4（49 秒，14 MB）](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4) · 怎么跑的见下文"Hi：两只机械臂拼出 Hi"一节
+**`gpt-6.1-terra` 只看一张形状示意图，用 Isaac Lab 里 X-Trainer 的两只机械臂拼出 "Hi"**：桌上没有任何标记，屏幕上也不显示进度和"完成"。
+拼在哪、拼多大由模型自己决定；右臂够不着的方块，它先放到桌子中间再交给左臂；14 次回复后它自己说"完成"并停下
+（494 秒，视频 4 倍速），cell 的隐藏核对结果与它一致。这是带示意图的 3 次运行中成功的 1 次，见下文表格。
+[1080p MP4（128 秒，11 MB）](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4) · [叠塔中途被推倒、自己补上（47 秒，3 MB）](demo/isaac_tower3_knocked_gpt61terra_x2_1080p.mp4)
 
 OpenAI 的 Skydive 和开源的 Opensky 证明了一件事：只要"看屏幕 → 决策 → 按键 → 再看"这个循环足够短，通用多模态大模型就能实时操作电脑。RoboSky 把这个循环搬到机械臂上：把机器人包装成一个 **cell（工位）**，它有一块渲染好的屏幕（相机画面、抓手标记、状态栏）和一套键盘，**一个按键就是一个动作单元**（`w/a/s/d` 平移 2 cm，`r/f` 升降，`g` 抓取，`o` 松开，`1/2` 切换左右臂）。任何能看截图、能回复按键的视觉语言模型都可以直接操作机器人，不需要针对机器人做训练。按键动作词表参考了 [Show-Harness](https://github.com/showlab/Show-Harness) 的语义动作单元，智能体循环参考了 Opensky。
 
@@ -32,7 +33,44 @@ flowchart LR
 
 通用多模态大模型（`gpt-6.1-terra`）只看渲染出来的工位屏幕截图、直接输出按键批次，无需机器人微调，也不给任何特权真值坐标。
 
-### Hi：两只机械臂拼出 Hi（顶部那段视频）
+### 只给示意图、桌上无标记拼出 Hi，由模型自己判断完成（顶部那段视频）
+
+在 Hi 场景上加 `--goal spell --hide_progress`：桌上什么都不画，屏幕上不显示进度，也没有"Task done"。右侧面板只有一张
+**SKETCH（示意图）**：一个方格是一个方块，圆点是球。它只给出形状，不告诉摆在哪、摆多大。操作提示里写的是机器人本身的
+事实：每只手臂能把零件放到桌面的哪些位置（按网格实测）、两臂回原位时会挡住哪里、两个零件贴在一起就再也抓不起来、
+要保持示意图的比例。加 `--self-judge` 后，模型自己说"完成"就结束运行。cell 的核对（两个字母分别拟合，位置任意，
+大小为示意图的 0.8–2.2 倍；i 在 H 右边；两字母底边对齐）从不显示给模型，只在每轮之后记进日志，用于评估。
+
+| 第几次 | 新加给模型的信息 | 结果（cell 的隐藏核对） | 回复数 | 总用时 | 经过 |
+| --- | --- | --- | :---: | :---: | --- |
+| 1 | 只有任务说明，没有示意图 | 自称完成，**不对** | 19 | 574 秒 | H 拼得很大，但 i 的点压在竖上；而且拼在了手臂回原位后会挡住的地方 |
+| 2 | 回原位后手臂挡住哪里 | 停滞 | 10 | 290 秒 | 一直往两只手臂都够不着的地方放 |
+| 3 | 示意图、每只手臂的可达范围 | 用满 30 轮 | 30 | 788 秒 | 第 11 次回复时 H 和 i 都已拼好；一个方块被手臂的落点标记盖住，看起来像缺了，去"修"时把两个方块挤在一起，再也抓不起来 |
+| 4 | 被标记盖住的情况、零件不能贴在一起 | 自称完成，**不对**（H 5/7，i 2/3） | 12 | 311 秒 | H 两条腿离得太远，横杠不在中间 |
+| **5**（视频） | 保持比例、先规划好全部 10 个位置 | **自称完成，正确**（H 7/7，i 3/3） | 14 | 494 秒 | 右臂通过桌子中间把 3 个方块交给左臂；核对刚通过它就说了"完成" |
+
+操作提示是每次失败后补充的，所以第 5 次只是最终设置的第一次运行，不代表成功率。
+
+```bash
+EXTRA="--parts_mode hi --goal spell --hide_progress" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0
+node scripts/screen_agent.js --cell http://127.0.0.1:8780 --provider openai --model gpt-6.1-terra --fast --self-judge
+```
+
+### 叠三层塔，中途被推倒
+
+同一个场景加 `--goal tower3`：用其中 3 个方块叠成塔。塔叠到 2 层时，脚本把顶上那块推开（`POST /api/perturb`，横向 11 cm、
+转 35°），事先没有告诉模型。它在桌上找到这块方块，重新拿起来把塔叠完：3 次回复，每次一个 `stack(...)`；因为每个路点都
+渲染一帧 1080p 画面，用时 82.8 秒（第一次录制渲染的帧少，用时 38.9 秒）。两次录制都成功。这里屏幕上仍显示"Tower height"
+（塔高）计数，所以模型也可以从计数上看出塔变矮了。
+[1080p MP4，2 倍速（47 秒，3 MB）](demo/isaac_tower3_knocked_gpt61terra_x2_1080p.mp4)
+
+```bash
+EXTRA="--parts_mode hi --goal tower3" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0
+# 塔叠到 2 层时：
+curl -X POST -d '{"part": "auto", "dx": 11, "dy": -2, "yaw": 35}' http://127.0.0.1:8780/api/perturb
+```
+
+### 桌上有标记：两只机械臂拼出 Hi
 
 为这个演示专门搭的场景（`--parts_mode hi`）：桌上的白色标记拼成 "Hi"，9 个方格，加一个圆当 i 的点；9 个橙色方块和
 1 个球摆在旁边，每个都放在够得着它目标的那只手臂一侧。模型拿到的只有屏幕、任务说明和一小段操作提示。
@@ -153,6 +191,10 @@ node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 3 --no
 | Cell 服务、按键协议、屏幕、观看页、急停和人工接管 | 可用，有单元测试；急停和人工接管现在能打断正在执行的一批按键 |
 | 指点动作 `goto(x,y)` + 画面刻度尺，一次回复完成抓取和放置，抓空自动停批 | 模拟器：可用，**`gpt-6.1-terra` 5/5 个种子都是 6 轮完成，平均 18.5 秒**，也用真实 Chrome 鼠标点击跑通；Isaac（2 个方块）：`gpt-6.1-terra` **7 个回合里 6 个 2/2，2–4 轮，18.8–37.7 秒**（相机反投影 + IK 路点） |
 | `--fast`（按键在前的流式回复，回复没写完就开始执行） | OpenAI 实测可用，按键比整条回复早约 0.5 秒开始执行 |
+| 按键以外的动作：带参数动作、视角、技能（`actions.json`），由模型自己选 | Isaac Task 1：**`gpt-6.1-terra` 5/5 个种子都是 1 次回复**（同一轮的按键 + goto：3/5，2 次回复），但每回合 23.0 秒对 17.0 秒；Hi：10/10，14 次回复，150.8 秒 |
+| 由模型自己判断完成（cell 加 `--hide_progress`，智能体加 `--self-judge`；屏幕上给一张目标示意图） | 看示意图拼 Hi：3 次运行中最后 1 次正确且自己停下，前 2 次过早自称完成或用满轮数 |
+| 外部扰动（`POST /api/perturb`：像人一样推一下零件） | 叠三层塔，叠到 2 层时顶块被推开：2/2 自己补上 |
+| 动作效率指标（`scripts/action_metrics.py`：每个零件的仿真用时，失败尝试单独计） | Isaac Task 1：技能版每个零件 22.5 秒（原来 32.2 秒），浪费 0 秒 |
 | 零 GPU 的 Task 1 分拣模拟器（3 个干净件 + 3 个脏件，蓝盒/红盒，双臂） | 可用；`gpt-6.1-terra` **6/6 全成功**，标准答案策略 5/5 种子全成功 |
 | 屏幕智能体：HTTP 屏幕（默认），或通过 DevTools 控制自己的 Chrome 屏幕（无 npm 依赖） | 可用，已用标准答案策略和真实 `gpt-6.1-terra` 端到端验证 |
 | 模型接入：OpenAI、阿里云百炼（千问）、OpenRouter、Gemini、本地 OpenAI 兼容服务 | 已实测 OpenAI（`gpt-6.1-terra` 与 `gpt-realtime-2.1`），其余通过模拟单测 |
@@ -167,7 +209,7 @@ node scripts/bench_sim.js --provider openai --model gpt-6.1-terra --seeds 3 --no
 git clone https://github.com/phy17/RoboSky.git && cd RoboSky
 pip install numpy pillow scipy          # Node >= 20 不需要装包
 
-npm run test:py && npm test             # 29 个 Python + 20 个 Node 测试，含完整的标准答案运行
+npm run test:py && npm test             # 55 个 Python + 24 个 Node 测试，含完整的标准答案运行
 
 python3 scripts/run_cell.py --port 8780 # 启动 cell；浏览器打开 http://127.0.0.1:8780/view 观看
 ```
@@ -191,6 +233,57 @@ node scripts/screen_agent.js --provider local --api-url http://127.0.0.1:8000/v1
 ```
 
 每次运行都会写出 `runs/<时间>_<策略>/trace.jsonl`（每轮的截屏、模型、按键耗时，按下的键，模型的一句话理由，cell 的执行结果）和 `summary.json`；加 `--save-frames` 还会保存模型看到的每一帧。
+
+## 动作：从单个按键到完整技能，由模型自己选
+
+除了按键和 `goto`，模型还可以写**带参数的动作、切换视角和技能**，在同一条回复里随意混用。菜单来自当前接入的机器人，
+模型只会看到这台机器人能做的动作：
+
+| 层级 | 动作 |
+| --- | --- |
+| 按键（精细调整） | `w a s d r f q e g o h 1 2`、`goto(x,y)` |
+| 带参数的动作 | `move(dx,dy,dz)` `rotate(yaw,pitch,roll)` `goto(x,y,h)` `push(d)` `pull(d)` `grip(w)` `wait(s)` |
+| 视角 | `look(相机)` `zoom(x,y)`（顶部相机局部放大 3 倍，带标尺读数） |
+| 技能 | `pick(x,y)` `place(x,y)` `pick_place` `stack` `press` `pull_open` `pour` `insert` `turn` `wipe` `push_to` `handover` |
+
+- cell（Python）和智能体（Node）共用一份动作目录 [`python/robosky/cell/actions.json`](python/robosky/cell/actions.json)，有测试保证两边对 20 组样例的解析完全一致。
+- 机器人可以自己执行某个动作（通过桥接协议声明 `MOVE`、`PICK` 等单元）；否则 cell 用基本按键**拼出**这个动作，
+  比如 `pick` = goto + 下降到桌面 + 夹取 + 抬起。拼出来的技能遇到意外照样会停（夹空、动作被拒、急停、人工接管），并说明停在哪一步。
+- 需要机器人自带控制器的动作（`turn`、`wipe`、`push_to`、`handover`、`wait`，以及 `rotate` 的俯仰和侧倾）只有实现了的机器人才会提供。
+- `--actions all|motion|keys` 控制给模型看多少菜单（`keys` = v0.3 的提示词，用于消融实验）。
+
+Isaac Lab X-Trainer（PhysX 物理），同一轮实验，Task 1（2 个方块）种子 0–4，`gpt-6.1-terra --fast`：
+
+| 给模型的菜单 | 成功 | 每回合回复数（成功的回合） | 平均用时（成功的回合） |
+| --- | :---: | :---: | :---: |
+| 按键 + `goto`（`--actions keys`） | 3/5 | 2 | 17.0 秒 |
+| 全部动作（`--actions all`） | 5/5 | **1** | 23.0 秒 |
+
+- 有了完整菜单，每个回合都**一条回复**完成，例如 `1 pick_place(457,650,340,430) h 2 pick_place(636,740,600,430)`。
+- 但每回合更慢：技能会把方块放低到盒子里再抬回来，按键版是从搬运高度直接松手。在 Isaac 上瓶颈是机械臂而不是模型
+  （每回合机械臂 14–27 秒，模型约 3.3 秒）。
+- 按键版的两次失败是同样两个方块（种子 1 和 4）在抬升时滑落。专门测试发现这两个抓取本来就不稳（抬升动作的细节不同，结果就不同），
+  所以 5/5 对 3/5 不能说明技能抓得更稳。
+- Hi 场景（9 个方块 + 1 个球）：10/10，14 次回复，150.8 秒；同一天早些时候按键版是 13 次回复、163.5 秒。模型仍然每条回复只放一个零件。
+
+**动作效率**（`scripts/action_metrics.py`）。在共享服务器上，墙钟时间量的是电脑忙不忙，所以 Isaac 后端额外统计仿真时间和
+指尖走过的路程，智能体的 trace 按动作单元记录它们（技能内部也拆开记）。每个零件拆成"伸手 + 抓取"（直到抓稳）和"搬运 + 放下"
+（直到松手）两段；失败的尝试（抓空、滑落、动作被拒）单独算作浪费。Task 1，种子 0–4，仿真秒数，每个零件取中位数：
+
+| | 伸手 + 抓取 | 搬运 + 放下 | 每个零件 | 每回合浪费 | 回复数 | 每回合模型用时 | 成功 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 技能版，改进前 | 6.6 | 24.5 | 32.2 | 10.7 秒 | 1 | 4.1 秒 | 5/5 |
+| 技能版，现在 | 5.2 | 17.9 | **22.5** | **0** | 1 | 3.5 秒 | 5/5 |
+| 按键 + `goto` | 4.9 | 16.1 | 21.4 | 16.9 秒 | 5.2 | 14.3 秒 | 3/5 |
+
+- "改进前"的 `place` 会把方块一直往盒子里压，直到动作被拒（压在盒底上）。现在下降碰到东西就停，`place(x,y,h)` 在离表面
+  h cm 处松手，比如 `place(868,452,10)` 从 10 cm 高处丢进盒子。
+- 机械臂停住且离目标不到 1.2 cm 时，逆运动学不再继续迭代（拿着东西抬升：中位数 1000 → 608 毫秒）。
+- 搬运仍然是最慢的一段（拿着东西的 `goto` 约 10 秒仿真时间），下一步是换成平滑的轨迹控制。
+
+```bash
+python3 scripts/action_metrics.py --group skills='runs/<技能版运行>_seed*' --group keys='runs/<按键版运行>_seed*'
+```
 
 ## 接入任意机器人：桥接协议（RBP/1）
 
@@ -230,13 +323,13 @@ python3 scripts/run_cell.py --bridge http://127.0.0.1:8790  # cell；然后让�
 
 在桌面上再按 `f`、在最高处再按 `r` 都是空操作（不再拒绝），所以 `f*10` 总会停在桌面。指尖低于 8 cm 时，超过 6 cm 的 goto 会被拒绝（否则会扫过桌面）。每批最多 32 个动作。
 
-**HTTP 接口**：`GET /api/screen.jpg`、`POST /api/step {"keys": "2 goto(612,548) f*10 g", "frame": {"w": 960}}`（带 `frame` 时回复里直接附上新画面的 base64 以及 `success`、`progress`）、`GET /api/state`、`GET /api/keys`（告诉你这个 cell 是否支持指点）、`POST /api/estop`；`/agent` 是智能体专属页面，`/view` 给人看（加 `?control=1` 可以用键盘和鼠标点击接管）。服务默认只监听 127.0.0.1，没有鉴权，远程访问请走 SSH 隧道。
+**HTTP 接口**：`GET /api/screen.jpg`、`POST /api/step {"keys": "2 goto(612,548) f*10 g", "frame": {"w": 960}}`（带 `frame` 时回复里直接附上新画面的 base64 以及 `success`、`progress`）、`GET /api/state`、`GET /api/keys`（告诉你这个 cell 是否支持指点）、`POST /api/estop`、`POST /api/perturb {"part": "auto", "dx": 0, "dy": 10, "yaw": 30}`（像人一样推一下零件；Isaac 后端）；`/agent` 是智能体专属页面，`/view` 给人看（加 `?control=1` 可以用键盘和鼠标点击接管）。服务默认只监听 127.0.0.1，没有鉴权，远程访问请走 SSH 隧道。
 
 **安全**：一批按键在执行前整体校验；遇到被拒绝的动作或抓空就停下这一批；急停后所有按键都会被拒绝，直到点 Resume，并且正在执行的一批会在下一个键之前停下；人在观看页按键后，正在执行的智能体批次会停下，3 秒内智能体的按键会被拒绝；智能体每一轮都带 epoch 令牌，操作员叫停后才到达的模型回复会被丢弃。
 
 ## 智能体循环
 
-每一轮：截屏 → 带截图和简短历史调用**一次**模型 → 校验按键 → 执行 → 读结果。沿用 Opensky 的做法：能关思考就关，回复是很短的 JSON，每批之后都给新截图，用 epoch 取消。针对机器人新增的：画面没变化、来回抖动时给模型警告；连续被拒绝就停下来；模型说"完成"时要和 cell 的判定核对。为提速新增的（v0.3）：指点动作和每批 32 个动作；按键接口的回复直接带回新画面和是否完成（省掉一次截屏和一次状态查询）；`--fast` 下模型先写按键、流式返回，按键字段一写完就开始执行（trace 里的 `act_ms` 是从本轮开始到第一个键发出的时间，`keys_ms` 是按键字段写完的时间）。
+每一轮：截屏 → 带截图和简短历史调用**一次**模型 → 校验按键 → 执行 → 读结果。沿用 Opensky 的做法：能关思考就关，回复是很短的 JSON，每批之后都给新截图，用 epoch 取消。针对机器人新增的：画面没变化、来回抖动时给模型警告；连续被拒绝就停下来；模型说"完成"时要和 cell 的判定核对（加 `--self-judge` 时改为模型说"完成"就结束，cell 的判定只在每轮之后记进日志，字段是 `cell_progress`）。为提速新增的（v0.3）：指点动作和每批 32 个动作；按键接口的回复直接带回新画面和是否完成（省掉一次截屏和一次状态查询）；`--fast` 下模型先写按键、流式返回，按键字段一写完就开始执行（trace 里的 `act_ms` 是从本轮开始到第一个键发出的时间，`keys_ms` 是按键字段写完的时间）。
 
 **部署位置**：跟 cell 放在同一台机器上。实测从实验室 Mac 到 GPU 服务器，每轮传 150 KB 截屏约 0.36 秒，按键往返约 0.12 秒，而模型调用本身约 1–3 秒。所以智能体放在 GPU 机器上，只在远程打开 `/view` 观看。
 
@@ -253,12 +346,12 @@ ssh -L 8780:127.0.0.1:8780 <gpu-host>                # 然后在本机打开 htt
 ## 代码结构
 
 ```text
-python/robosky/cell/      keys.py, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py, bridge.py（RBP/1）
+python/robosky/cell/      keys.py, actions.json + actions.py（带参数动作、视角、技能）, sorting_sim.py, screen.py, server.py, pages.py, xtrainer_isaac.py, bridge.py（RBP/1）
 python/robosky/           probe.py, rgb_perception.py, sweep_planner.py（支撑感知重试工具）
 src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
                           stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
 backend/                  xtrainer_cell_server.py（Isaac Lab），mock_robot_server.py（2x2 重试模拟）
-scripts/                  run_cell.py, run_bridge.py, check_bridge.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+scripts/                  run_cell.py, run_bridge.py, check_bridge.py, screen_agent.js, bench_sim.js, action_metrics.py, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
 docs/                     PROTOCOL.md, PROTOCOL_CN.md（RoboSky 桥接协议）
 demo/                     实录 Isaac Lab 与零 GPU 模拟器演示视频及 README 动态预览 GIF
 prompts/                  opensky_cell_operator.md（用 Opensky 桌面应用操作 cell）

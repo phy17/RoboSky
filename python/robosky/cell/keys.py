@@ -15,6 +15,12 @@ TOP camera, with x and y in 0..1000 read from the rulers drawn on that image. On
 replaces a whole run of w/a/s/d presses, which is what makes a full pick or place fit in
 one model reply. A goto counts as one key in a batch.
 
+Beyond the keys, a batch may hold ACTIONS written as calls: parameterised motions
+(``move(0,3,-4)``, ``rotate(0,30)``, ``goto(x,y,h)``, ``push(5)``, ``grip(4)``), view changes
+(``look(front)``, ``zoom(x,y)``) and skills (``pick(x,y)``, ``place(x,y)``, ``stack``, ``press``,
+``pull_open``, ``pour``, ``insert``, ``turn``, ``wipe``, ``push_to``, ``handover``). Their catalog is
+actions.json (see actions.py); each counts as one key, and the model mixes them freely with keys.
+
 This table is the single source of truth: the cell server serves it at ``/api/keys``
 and the screen agent (src/cell-keys.js) mirrors it; a test keeps them in sync.
 """
@@ -54,8 +60,8 @@ MOVE_TOKENS = ("MV_FWD", "MV_BACK", "MV_LEFT", "MV_RIGHT", "MV_UP", "MV_DOWN")
 ARM_TOKENS = ("SELECT_LEFT", "SELECT_RIGHT")
 
 _ITEM = re.compile(r"^([A-Za-z0-9_]+)(?:\*(\d+))?$")
-# one batch item: a pointer call "goto(412, 233)" (also "click(...)"), or a plain item "w*3"
-_TOKENS = re.compile(r"(?i)\b(?:goto|click)\s*\([^)]*\)|[^\s,]+")
+# one batch item: a call "goto(412, 233)" / "pick(412,233)" (any name(...)), or a plain item "w*3"
+_TOKENS = re.compile(r"(?i)\b[a-z_]+\s*\([^)]*\)|[^\s,]+")
 _POINTER = re.compile(r"(?i)^(?:goto|click)\s*\(\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*\)$")
 _CANON_GOTO = re.compile(r"^goto\((\d+),(\d+)\)$")
 
@@ -73,6 +79,15 @@ def goto_target(key: str) -> tuple[int, int] | None:
     """``(x, y)`` of a canonical ``goto(x,y)`` item, or None for an ordinary key."""
     m = _CANON_GOTO.match(key)
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _call_item(item: str) -> str:
+    """A two-number goto keeps its original parser and messages; every other call goes to the
+    action catalog."""
+    if _POINTER.match(item.strip()):
+        return _pointer_item(item)
+    from .actions import parse_call
+    return parse_call(item)
 
 
 def _pointer_item(item: str) -> str:
@@ -120,7 +135,7 @@ def parse_key_sequence(seq, max_keys: int = MAX_KEYS_PER_BATCH, max_repeat: int 
     keys: list[str] = []
     for item in items:
         if "(" in item or ")" in item:
-            keys.append(_pointer_item(item))
+            keys.append(_call_item(item))
             continue
         m = _ITEM.match(item)
         if not m:
@@ -145,7 +160,7 @@ def compress_keys(keys: list[str]) -> str:
     i = 0
     while i < len(keys):
         j = i + 1
-        if not keys[i].lower().startswith("goto("):  # pointer moves are never folded into "goto(..)*n"
+        if "(" not in keys[i]:  # calls (goto, pick, ...) are never folded into "goto(..)*n"
             while j < len(keys) and keys[j] == keys[i]:
                 j += 1
         n = j - i

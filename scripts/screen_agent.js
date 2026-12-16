@@ -18,7 +18,10 @@
  *
  * Options: --fast (= --stream --keys-first), --no-pointer (keys only, even if the cell has
  * goto), --no-early (stream, but press only after the full reply), --image-width/--image-quality,
- * --max-turns, --time-limit, --reset-seed, --save-frames, --quiet.
+ * --max-turns, --time-limit, --reset-seed, --save-frames, --quiet,
+ * --actions all|motion|keys (how much of the robot's action menu the model is shown: everything,
+ * no skills, or none = the key-only prompt of v0.3), --self-judge (the model alone decides when the task
+ * is done and its "done" ends the run; use with a cell started with --hide_progress).
  *
  * Keys are never put on the command line; they come from the provider's environment variable,
  * or from a .env file in the repository root (git-ignored), e.g. OPENAI_API_KEY=...
@@ -58,6 +61,14 @@ function parseArgs(argv) {
     }
   }
   return out;
+}
+
+/** --actions all (default) | motion | keys: how much of the robot's action menu the model is shown. */
+function pickActions(level, menu) {
+  if (level === "keys" || level === "none") return [];
+  if (level === "motion") return menu.filter((a) => a.level !== "skill");
+  if (level !== "all") throw new Error(`--actions must be all, motion or keys (got ${level})`);
+  return menu;
 }
 
 function makePolicy(args, screen) {
@@ -115,6 +126,8 @@ async function main() {
     keysFirst: Boolean(args.fast || args["keys-first"]),
     howto: args.task ? "" : st.howto || "",
     howtoExamples: args.task ? [] : st.howto_examples || [],
+    actions: pickActions(args.actions || "all", screen.actions || []),
+    selfJudge: Boolean(args["self-judge"]),
     earlyPress: !args["no-early"],
     maxTurns: Number(args["max-turns"] || 150),
     timeLimitS: Number(args["time-limit"] || 1800),
@@ -144,7 +157,7 @@ async function main() {
     }
   });
 
-  console.log(`[robosky-agent] cell ${cellUrl} | screen ${screen.kind} | policy ${policy.name} | pointer ${agent.pointer} | fast ${Boolean(args.fast)} | run ${runDir}`);
+  console.log(`[robosky-agent] cell ${cellUrl} | screen ${screen.kind} | policy ${policy.name} | pointer ${agent.pointer} | actions ${agent.actions.length} | fast ${Boolean(args.fast)} | run ${runDir}`);
   console.log(`[robosky-agent] task: ${task}`);
   const summary = await agent.run();
   const final = await screen.state({ privileged: false }).catch(() => null);
@@ -161,4 +174,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseArgs, makePolicy, loadDotEnv };
+module.exports = { parseArgs, makePolicy, loadDotEnv, pickActions };

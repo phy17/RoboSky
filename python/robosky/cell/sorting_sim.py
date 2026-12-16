@@ -259,6 +259,10 @@ class SortingSim:
             ],
         }
 
+    def height_cm(self, arm_name: str) -> float:
+        """Fingertip height above the table, without drawing the screen."""
+        return float(self.arms[arm_name].ee[2]) * 100
+
     def observe(self) -> dict:
         scene_hi = self._draw_scene(scale=3, with_arms=False)
         top = self._draw_scene(scale=1, with_arms=True)
