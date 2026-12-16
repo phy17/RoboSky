@@ -280,6 +280,10 @@ $$\text{OOD}(o) = \big(d_{\text{VLM}}(o) > q_{95}^{\text{ref}}\big) \lor \big(m_
 - [Harness VLA](https://github.com/RLinf/RPent)：把冻结 VLA 当作可重试原语来调度。
 - X-Trainer 的 Isaac Lab 任务来自 leisaac / X-Trainer。
 
+## 所属机构
+
+本项目研发于**安徽大学具身智能研究院**（Institute of Embodied Intelligence, Anhui University）。
+
 ## 协议
 
 [MIT](LICENSE)
