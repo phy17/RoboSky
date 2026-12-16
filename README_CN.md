@@ -4,6 +4,8 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
+[![CI](https://github.com/phy17/RoboSky/actions/workflows/ci.yml/badge.svg)](https://github.com/phy17/RoboSky/actions/workflows/ci.yml)
+
 [![gpt-6.1-terra 只看工位屏幕，在 Isaac Lab 里用 X-Trainer 两只机械臂拼出 Hi](demo/isaac_Hi_ball_gpt61terra_preview.webp)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4)
 
 **`gpt-6.1-terra` 只看这块屏幕，用 Isaac Lab 里 X-Trainer 的两只机械臂拼出 "Hi"**：9 个方块，外加一个球当 i 上面的点，

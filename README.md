@@ -4,6 +4,7 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
+[![CI](https://github.com/phy17/RoboSky/actions/workflows/ci.yml/badge.svg)](https://github.com/phy17/RoboSky/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
