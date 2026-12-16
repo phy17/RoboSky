@@ -9,12 +9,16 @@
 [![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
-[![gpt-6.1-terra 只看一张形状示意图，桌上没有任何标记，在 Isaac Lab 里用 X-Trainer 两只机械臂拼出 Hi，并自己判断完成](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_preview.webp)](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4)
+[![gpt-6.1-terra 在 Isaac Lab 里只看屏幕操作 X-Trainer 双臂：照着形状示意图拼出 Hi 并自己判断完成；叠塔时顶块被推开后自己补上](demo/isaac_Hi_then_tower_gpt61terra_preview.webp)](demo/isaac_Hi_then_tower_gpt61terra_x4_1080p.mp4)
 
-**`gpt-6.1-terra` 只看一张形状示意图，用 Isaac Lab 里 X-Trainer 的两只机械臂拼出 "Hi"**：桌上没有任何标记，屏幕上也不显示进度和"完成"。
-拼在哪、拼多大由模型自己决定；右臂够不着的方块，它先放到桌子中间再交给左臂；14 次回复后它自己说"完成"并停下
-（494 秒，视频 4 倍速），cell 的隐藏核对结果与它一致。这是带示意图的 3 次运行中成功的 1 次，见下文表格。
-[1080p MP4（128 秒，11 MB）](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4) · [叠塔中途被推倒、自己补上（47 秒，3 MB）](demo/isaac_tower3_knocked_gpt61terra_x2_1080p.mp4)
+**`gpt-6.1-terra` 只看这块屏幕，操作 Isaac Lab 里 X-Trainer 的两只机械臂**（两段都是 4 倍速）：
+
+1. **只给形状示意图拼出 "Hi"**：桌上没有任何标记，屏幕上也不显示进度和"完成"。拼在哪、拼多大由模型自己决定；右臂够不着的
+   方块，它先放到桌子中间再交给左臂；14 次回复后它自己说"完成"并停下（494 秒），cell 的隐藏核对结果与它一致。这是带示意图的
+   3 次运行中成功的 1 次，见下文表格。
+2. **叠三层塔，中途被推倒**：塔叠到 2 层时，事先不告诉模型就把顶上那块推开；它找到这块方块，把塔叠完（3 次回复）。
+
+[1080p MP4（152 秒，15 MB）](demo/isaac_Hi_then_tower_gpt61terra_x4_1080p.mp4)
 
 OpenAI 的 Skydive 和开源的 Opensky 证明了一件事：只要"看屏幕 → 决策 → 按键 → 再看"这个循环足够短，通用多模态大模型就能实时操作电脑。RoboSky 把这个循环搬到机械臂上：把机器人包装成一个 **cell（工位）**，它有一块渲染好的屏幕（相机画面、抓手标记、状态栏）和一套键盘，**一个按键就是一个动作单元**（`w/a/s/d` 平移 2 cm，`r/f` 升降，`g` 抓取，`o` 松开，`1/2` 切换左右臂）。任何能看截图、能回复按键的视觉语言模型都可以直接操作机器人，不需要针对机器人做训练。按键动作词表参考了 [Show-Harness](https://github.com/showlab/Show-Harness) 的语义动作单元，智能体循环参考了 Opensky。
 
@@ -33,7 +37,7 @@ flowchart LR
 
 通用多模态大模型（`gpt-6.1-terra`）只看渲染出来的工位屏幕截图、直接输出按键批次，无需机器人微调，也不给任何特权真值坐标。
 
-### 只给示意图、桌上无标记拼出 Hi，由模型自己判断完成（顶部那段视频）
+### 只给示意图、桌上无标记拼出 Hi，由模型自己判断完成（顶部视频的前半段）
 
 在 Hi 场景上加 `--goal spell --hide_progress`：桌上什么都不画，屏幕上不显示进度，也没有"Task done"。右侧面板只有一张
 **SKETCH（示意图）**：一个方格是一个方块，圆点是球。它只给出形状，不告诉摆在哪、摆多大。操作提示里写的是机器人本身的
@@ -56,7 +60,7 @@ EXTRA="--parts_mode hi --goal spell --hide_progress" bash scripts/run_xtrainer_c
 node scripts/screen_agent.js --cell http://127.0.0.1:8780 --provider openai --model gpt-6.1-terra --fast --self-judge
 ```
 
-### 叠三层塔，中途被推倒
+### 叠三层塔，中途被推倒（顶部视频的后半段）
 
 同一个场景加 `--goal tower3`：用其中 3 个方块叠成塔。塔叠到 2 层时，脚本把顶上那块推开（`POST /api/perturb`，横向 11 cm、
 转 35°），事先没有告诉模型。它在桌上找到这块方块，重新拿起来把塔叠完：3 次回复，每次一个 `stack(...)`；因为每个路点都
@@ -82,10 +86,6 @@ curl -X POST -d '{"part": "auto", "dx": 11, "dy": -2, "yaw": 35}' http://127.0.0
 | "HI"，10 个方块 | `gpt-6.1-terra --fast`，指点 | **10 / 10** | 12 / 286 | 150.7 秒 | |
 | "Hi"，9 方块 + 球 | 指点 oracle（特权状态） | **10 / 10** | 10 / 282 | 122.6 秒 | |
 | "HI"，10 个方块 | 指点 oracle（特权状态） | **10 / 10** | 10 / 282 | 116.4 秒 | |
-
-关于视频：模型完成之后，两只手臂是手动挪到两边的（两批按键，不算在 163.5 秒里），这样整个单词都露出来。1080p 视频是
-同一个回合重新渲染的：物理在 CPU 上跑、结果确定，所以 `scripts/replay_run.py` 用同一个种子按原顺序重放录下的按键批次，
-相机分辨率调高（`--cam_scale 2 --screen_scale 1.5`）；13 批的结果和实时运行时完全一致，每一帧都保留原来的时间点。
 
 ```bash
 EXTRA="--parts_mode hi" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0    # 加 --hi_word HI 就是 10 个方块的 "HI"

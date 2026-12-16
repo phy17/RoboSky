@@ -9,13 +9,18 @@
 [![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
-[![gpt-6.1-terra spells "Hi" with two X-Trainer arms in Isaac Lab from a shape sketch, with no marks on the table, and decides by itself when it is done](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_preview.webp)](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4)
+[![gpt-6.1-terra in Isaac Lab: spells "Hi" with two X-Trainer arms from a shape sketch and decides by itself when it is done, then rebuilds a tower of 3 after its top cube is knocked off](demo/isaac_Hi_then_tower_gpt61terra_preview.webp)](demo/isaac_Hi_then_tower_gpt61terra_x4_1080p.mp4)
 
-**`gpt-6.1-terra` spells "Hi" with the two X-Trainer arms in Isaac Lab from a shape sketch only**: no marks on the
-table, no progress and no "done" on the screen. The model chose where and how big, handed the cubes its right arm
-could not reach to the left arm through the middle of the table, and said "done" by itself after 14 replies
-(494 s, shown at 4x); the cell's hidden check agreed. This is 1 of 3 runs with the sketch (table below).
-[1080p MP4 (128 s, 11 MB)](demo/isaac_spell_Hi_sketch_selfjudged_gpt61terra_x4_1080p.mp4) · [tower knocked over halfway, rebuilt (47 s, 3 MB)](demo/isaac_tower3_knocked_gpt61terra_x2_1080p.mp4)
+**`gpt-6.1-terra` operates the two X-Trainer arms in Isaac Lab, seeing only this screen** (both clips at 4x):
+
+1. **"Hi" from a shape sketch only**: no marks on the table, no progress and no "done" on the screen. The model chose
+   where and how big, handed the cubes its right arm could not reach to the left arm through the middle of the
+   table, and said "done" by itself after 14 replies (494 s); the cell's hidden check agreed. This is 1 of 3 runs
+   with the sketch (table below).
+2. **A tower of 3, knocked over halfway**: when the tower was 2 high, its top cube was pushed off without telling
+   the model; it found the cube and finished the tower (3 replies).
+
+[1080p MP4 (152 s, 15 MB)](demo/isaac_Hi_then_tower_gpt61terra_x4_1080p.mp4)
 
 OpenAI's Skydive and its open-source counterpart Opensky showed that a general multimodal model can
 drive a computer in real time if the loop is short: look at the screen, decide, press, look again.
@@ -41,7 +46,7 @@ flowchart LR
 
 A general multimodal model (`gpt-6.1-terra`) receives only the rendered cell screenshot and replies with key batches—no robot fine-tuning, no privileged coordinates.
 
-### Hi from a sketch, no marks: the model decides when it is done (the video at the top)
+### Hi from a sketch, no marks: the model decides when it is done (first part of the video at the top)
 
 `--goal spell --hide_progress` on the Hi scene: nothing is drawn on the table, and the screen shows no progress and
 no "Task done". The right panel shows a **SKETCH** of the word (each square one cube, the dot the ball): the shape,
@@ -66,7 +71,7 @@ EXTRA="--parts_mode hi --goal spell --hide_progress" bash scripts/run_xtrainer_c
 node scripts/screen_agent.js --cell http://127.0.0.1:8780 --provider openai --model gpt-6.1-terra --fast --self-judge
 ```
 
-### Tower of 3, knocked over halfway
+### Tower of 3, knocked over halfway (second part of the video at the top)
 
 `--goal tower3` on the same scene: stack 3 of the cubes. When the tower was 2 high, a script pushed its top cube off
 (`POST /api/perturb`, 11 cm sideways, turned 35°); the model was not told. It found the cube on the table, picked it
@@ -94,12 +99,6 @@ mark. The model gets the screen, the task line and a short how-to, nothing else.
 | "HI", 10 cubes | `gpt-6.1-terra --fast`, pointer | **10 / 10** | 12 / 286 | 150.7 s | |
 | "Hi", 9 cubes + ball | pointer oracle (privileged state) | **10 / 10** | 10 / 282 | 122.6 s | |
 | "HI", 10 cubes | pointer oracle (privileged state) | **10 / 10** | 10 / 282 | 116.4 s | |
-
-About the video: after the model had finished, the two arms were moved aside by hand (two key batches, not part
-of the 163.5 s) so the whole word is visible. The 1080p video is the same episode rendered again: physics runs on
-the CPU and is deterministic, so `scripts/replay_run.py` replays the recorded key batches on the same seed with
-sharper cameras (`--cam_scale 2 --screen_scale 1.5`); all 13 batches gave the same result as in the live run, and
-every frame keeps its original time.
 
 ```bash
 EXTRA="--parts_mode hi" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0    # add --hi_word HI for the 10-cube "HI"
