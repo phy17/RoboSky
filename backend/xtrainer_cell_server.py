@@ -24,7 +24,13 @@ parser.add_argument("--trace", default="", help="append cell events to this JSON
 parser.add_argument("--record_dir", default="", help="save every rendered frame here (for scripts/make_video.py)")
 parser.add_argument("--arm_gain", type=float, default=4.0, help="arm joint stiffness multiplier for key control")
 parser.add_argument("--grip_stiffness", type=float, default=2000.0)
-parser.add_argument("--parts_mode", choices=["cubes", "nova"], default="cubes", help="cubes: one white + one black cube; nova: the six bowl parts")
+parser.add_argument("--parts_mode", choices=["cubes", "nova", "hi"], default="cubes",
+                    help="cubes: one white + one black cube; nova: the six bowl parts; hi: spell HI with 10 cubes")
+parser.add_argument("--hi_free", action="store_true", help="hi scene without the target squares: the agent lays out the word itself")
+parser.add_argument("--hi_word", choices=["Hi", "HI"], default="Hi", help="Hi: i = 2 cubes + a ball as its dot; HI: all cubes")
+parser.add_argument("--cam_scale", type=float, default=1.0, help="camera resolution multiplier (2 = 1280x960; for recordings)")
+parser.add_argument("--screen_scale", type=float, default=1.0, help="draw the cell screen this much larger (1.5 = 1920x1080)")
+parser.add_argument("--jpeg_quality", type=int, default=82, help="JPEG quality of the screen frames (and recordings)")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 app = AppLauncher(vars(args)).app
@@ -39,8 +45,10 @@ from robosky.cell.xtrainer_isaac import XTrainerIsaacBackend  # noqa: E402
 def main() -> None:
     backend = XTrainerIsaacBackend(device=args.device, seed=args.seed, orient=args.orient,
                                    arm_gain=args.arm_gain, grip_stiffness=args.grip_stiffness,
-                                   parts_mode=args.parts_mode)
-    rt = CellRuntime(backend, trace_path=args.trace or None, record_dir=args.record_dir or None)
+                                   parts_mode=args.parts_mode, hi_free=args.hi_free, hi_word=args.hi_word,
+                                   cam_scale=args.cam_scale)
+    rt = CellRuntime(backend, trace_path=args.trace or None, record_dir=args.record_dir or None,
+                     screen_scale=args.screen_scale, jpeg_quality=args.jpeg_quality)
     httpd = serve(rt, args.host, args.port)
     host, port = httpd.server_address[:2]
     print(f"[robosky-cell] xtrainer task1 on http://{host}:{port}  (agent screen: /agent, viewer: /view)", flush=True)

@@ -43,6 +43,59 @@ DOT_HEIGHT_M = 0.012     # the screen dot (and the goto plane) sits this far abo
 TASK_TEXT = "Put the good (clean) parts into the BLUE box and the dirty parts into the RED box."
 BOX_OF = {"blue": "KLT_good", "red": "KLT_bad"}
 
+# "hi" scene: spell "Hi" on the table, read from the TOP camera: 'X' = a cube, 'O' = the ball that
+# is the dot of the i (a white circle marks its spot, a little higher than the H's top row).
+# The gripper opens along world y (image up/down, 10 cm wide), so rows sit further apart than
+# columns: the opening fingers of a part being set down must not push its neighbours.
+HI_PATTERN = ("X.X..O", "XXX..X", "X.X..X")
+HI_PATTERN_CAPS = ("X.X..X", "XXX..X", "X.X..X")  # --hi_word HI: all cubes, I = 3 cubes (6 cm columns)
+HI_LEFT_COLS = 2  # columns 0-1 (the H's left leg and bar) are the left arm's, the rest the right arm's
+HI_COL_M, HI_ROW_M = 0.07, 0.075
+HI_DOT_LIFT_M = 0.015  # the i's dot sits this much further up than its row, apart from the stem
+HI_CENTER = (0.55, -0.20)  # arms reach the table only for y <= -0.10, within ~0.62 m of their base
+HI_COLOR = (1.0, 0.42, 0.05)
+HI_BALL_DAMPING = 8.0  # angular / linear damping of the ball (1/s): a rubber ball on a mat, not a marble
+# where the loose parts start (env frame, metres): 4 on the left arm's side, 6 on the right arm's,
+# as many as each arm has spots to fill (the H's right leg and the i are the right arm's; the ball
+# starts on one of the right-hand spots)
+HI_SOURCES = ((0.20, -0.13), (0.20, -0.25), (0.20, -0.37), (0.30, -0.37),
+              (0.86, -0.12), (0.86, -0.24), (0.86, -0.36), (0.77, -0.37), (0.95, -0.20), (0.95, -0.32))
+HI_RIGHT_SOURCES = 4  # HI_SOURCES[4:] are the right arm's
+HI_TASK = "Spell Hi on the table: orange cubes on the white squares, the ball on the white circle (TOP camera)."
+HI_TASK_CAPS = "Spell HI on the table: put one orange cube on each white square of the TOP camera."
+HI_TASK_FREE = ("Spell the word Hi on the table with the 9 orange cubes and the ball, readable on the TOP camera "
+                "(H = 3 columns of 3 cubes with only the middle row in the centre column; i = 2 stacked cubes "
+                "with the ball as its dot above them).")
+HI_CELL_TOL_M = 0.022   # a part within this distance of a spot's centre fills it
+HI_HOWTO = """- The TOP CAMERA shows where every part goes: each WHITE SQUARE needs one orange cube, the WHITE CIRCLE (the
+  dot of the i, above the i's two squares) needs the BALL. They are target marks on the table, not grippers; a
+  filled one turns GREEN and the chip "Hi spots filled" counts them. Never move a part that already sits on its
+  spot. A part set down hides its mark: remember where the marks were.
+- One reply moves one part: "goto(cx,cy) f*10 g r*4 goto(sx,sy) f*10 o" = travel to the CENTRE of a loose part,
+  lower, grasp, lift 8 cm, travel to the CENTRE of its empty spot, lower until it touches the table, release.
+  The release opens the fingers gently and backs the gripper up to 8 cm, ready for the next goto.
+- Read both centres off the rulers; a spot is only about 40 units wide, so point at the small cross in its middle.
+  The H's three columns are only about 50 units apart: check which column a spot is in before you point.
+- Split the work: the LEFT arm (1) builds the H's left leg and its middle bar with the 4 cubes on the left
+  side; the RIGHT arm (2) builds the H's right leg and the i (2 cubes and the ball) with the 6 parts on the
+  right side. Each arm only reaches its own side. Press h (both arms home) before switching arms, so the arms
+  never meet over the letters.
+- A missed grasp stops the batch ("grasp caught nothing"): compare the dot with the part, correct the point, retry."""
+HI_HOWTO_FREE = HI_HOWTO.replace(
+    """- The TOP CAMERA shows where every part goes: each WHITE SQUARE needs one orange cube, the WHITE CIRCLE (the
+  dot of the i, above the i's two squares) needs the BALL. They are target marks on the table, not grippers; a
+  filled one turns GREEN and the chip "Hi spots filled" counts them. Never move a part that already sits on its
+  spot. A part set down hides its mark: remember where the marks were.""",
+    """- Plan the letters first: H and i side by side in the middle of the table, cubes about 50 units apart
+  left-right and 65 units apart up-down on the rulers, the ball above the i's stem. The chip "Hi spots filled"
+  counts parts that fit a Hi.""").replace(
+    "travel to the CENTRE of its empty spot", "travel to the spot for the next part of the letter")
+HI_EXAMPLES = (
+    ("Left arm: loose cube at (231,612) onto the empty square at (395,575).", "1 goto(231,612) f*10 g r*4 goto(395,575) f*10 o"),
+    ("The H's left leg and bar are done; right arm next, so both arms home first.", "h 2 goto(861,640) f*10 g r*4 goto(652,650) f*10 o"),
+    ("Right arm: the ball at (744,742) onto the white circle at (620,632), the dot of the i.", "goto(744,742) f*10 g r*4 goto(620,632) f*10 o"),
+    ("Grasp missed: the dot is about 2 cm right of the cube centre.", "goto(244,612) g r*4 goto(470,575) f*10 o"),
+)
 
 def _never_done(env):
     return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
@@ -61,12 +114,18 @@ class XTrainerIsaacBackend:
 
     def __init__(self, device: str = "cuda:0", seed: int = 0, orient: str = "hold",
                  tol_m: float = 0.004, max_iters: int = 12, arm_gain: float = 4.0, grip_stiffness: float = 2000.0,
-                 parts_mode: str = "cubes", cube_size: float = 0.045):
+                 parts_mode: str = "cubes", cube_size: float = 0.045, hi_free: bool = False, hi_word: str = "Hi",
+                 cam_scale: float = 1.0):
         self.orient = orient
         self.tol_m = tol_m
         self.max_iters = max_iters
         self.debug = None  # set to a list to record IK iterations
         cfg = parse_env_cfg("task1", device=device, num_envs=1)
+        if cam_scale != 1.0:  # sharper camera images for recordings (rendering only; physics unchanged)
+            for cam in ("top", "left_wrist", "right_wrist"):
+                c = getattr(cfg.scene, cam, None)
+                if c is not None:
+                    c.width, c.height = int(round(c.width * cam_scale)), int(round(c.height * cam_scale))
         cfg.use_teleop_device("xtrainerleader")  # absolute joint-position actions (16)
         # Key-driven control tuning (this cell only; scene and parts untouched): stiffer arm
         # joints so each 2 cm key settles in fewer physics steps, and a firmer gripper (up to
@@ -92,23 +151,47 @@ class XTrainerIsaacBackend:
         cfg.recorders = None
         self.parts_mode = parts_mode
         self.cube_size = cube_size
-        if parts_mode == "cubes":
+        self.hi_free = hi_free
+        self.hi_cells = []  # "hi" scene: (col, row, x, y, shape) of every spot of the word
+        self.hi_word = hi_word
+        if parts_mode == "hi":
+            pattern, col_m = (HI_PATTERN_CAPS, 0.06) if hi_word == "HI" else (HI_PATTERN, HI_COL_M)
+            ncol, nrow = len(pattern[0]), len(pattern)
+            for r, line in enumerate(pattern):
+                for c, ch in enumerate(line):
+                    if ch in "XO":
+                        lift = HI_DOT_LIFT_M if ch == "O" else 0.0
+                        self.hi_cells.append((c, r, HI_CENTER[0] + (c - (ncol - 1) / 2) * col_m,
+                                              HI_CENTER[1] + ((nrow - 1) / 2 - r) * HI_ROW_M + lift,
+                                              "ball" if ch == "O" else "cube"))
+        if parts_mode in ("cubes", "hi"):
             # Easy-to-grasp stand-ins for the bowl-shaped Nova parts: a WHITE (clean) and a BLACK
             # (dirty) 4.5 cm cube. Same robot, table, boxes, cameras and box-membership test.
+            # "hi": one orange cube per square of the word instead.
             import isaaclab.sim as sim_utils
             from isaaclab.assets import RigidObjectCfg
 
-            for name, color, x in (("cube_white", (0.93, 0.93, 0.93), 0.70), ("cube_black", (0.04, 0.04, 0.04), 0.40)):
+            if parts_mode == "hi":
+                n_cubes = sum(1 for cell in self.hi_cells if cell[4] == "cube")
+                spawn = [(f"cube_{k:02d}", HI_COLOR, 0.1 * k) for k in range(n_cubes)]
+                spawn += [("ball", HI_COLOR, 0.1 * (n_cubes + k)) for k in range(len(self.hi_cells) - n_cubes)][:1]
+            else:
+                spawn = [("cube_white", (0.93, 0.93, 0.93), 0.70), ("cube_black", (0.04, 0.04, 0.04), 0.40)]
+            for name, color, x in spawn:
+                common = dict(
+                    mass_props=sim_utils.MassPropertiesCfg(mass=0.05),
+                    collision_props=sim_utils.CollisionPropertiesCfg(),
+                    visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=color, roughness=0.6),
+                    physics_material=sim_utils.RigidBodyMaterialCfg(static_friction=1.2, dynamic_friction=1.0),
+                )
+                if name == "ball":  # damped so a nudge does not roll it off the table
+                    shape = sim_utils.SphereCfg(radius=cube_size / 2, rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                        angular_damping=HI_BALL_DAMPING, linear_damping=HI_BALL_DAMPING / 4), **common)
+                else:
+                    shape = sim_utils.CuboidCfg(size=(cube_size, cube_size, cube_size),
+                                                rigid_props=sim_utils.RigidBodyPropertiesCfg(), **common)
                 setattr(cfg.scene, name, RigidObjectCfg(
-                    prim_path="{ENV_REGEX_NS}/" + name,
-                    spawn=sim_utils.CuboidCfg(
-                        size=(cube_size, cube_size, cube_size),
-                        rigid_props=sim_utils.RigidBodyPropertiesCfg(),
-                        mass_props=sim_utils.MassPropertiesCfg(mass=0.05),
-                        collision_props=sim_utils.CollisionPropertiesCfg(),
-                        visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=color, roughness=0.6),
-                        physics_material=sim_utils.RigidBodyMaterialCfg(static_friction=1.2, dynamic_friction=1.0),
-                    ),
+                    prim_path="{ENV_REGEX_NS}/" + name, spawn=shape,
                     init_state=RigidObjectCfg.InitialStateCfg(pos=(x, -0.6, 0.3)),
                 ))
         self.env = gym.make("task1", cfg=cfg).unwrapped
@@ -132,13 +215,18 @@ class XTrainerIsaacBackend:
         if parts_mode == "cubes":
             self.good, self.bad = ["cube_white"], ["cube_black"]
             self.task = "Put the WHITE (clean) cube into the BLUE box and the BLACK (dirty) cube into the RED box."
+        elif parts_mode == "hi":
+            self.good, self.bad = [name for name, _, _ in spawn], []
+            self.task = HI_TASK_FREE if hi_free else (HI_TASK_CAPS if hi_word == "HI" else HI_TASK)
+            self.howto = HI_HOWTO_FREE if hi_free else HI_HOWTO
+            self.howto_examples = [list(e) for e in HI_EXAMPLES]
         self.parts = self.good + self.bad
         self.kind = {n: "clean" for n in self.good} | {n: "dirty" for n in self.bad}
-        if parts_mode == "cubes":
+        if parts_mode in ("cubes", "hi"):
             h = cube_size / 2
             self.local_center = {n: torch.zeros(3, device=self.dev) for n in self.parts}
             self.half_size = {n: [h, h, h] for n in self.parts}
-            self.local_points = {n: self._cube_points(h) for n in self.parts}
+            self.local_points = {n: self._sphere_points(h) if n == "ball" else self._cube_points(h) for n in self.parts}
         else:
             self.local_center, self.half_size, self.local_points = self._part_geometry()
         self._last_obs = None
@@ -277,6 +365,99 @@ class XTrainerIsaacBackend:
                 faces.append(f)
         return torch.cat(faces).to(self.dev)
 
+    def _sphere_points(self, r: float, n: int = 300) -> torch.Tensor:
+        """Points on a sphere of radius r (body frame), Fibonacci spiral."""
+        k = torch.arange(n, dtype=torch.float32) + 0.5
+        phi = torch.acos(1 - 2 * k / n)
+        th = math.pi * (1 + 5 ** 0.5) * k
+        return (r * torch.stack([torch.cos(th) * torch.sin(phi), torch.sin(th) * torch.sin(phi), torch.cos(phi)], 1)).to(self.dev)
+
+    def _shape(self, name: str) -> str:
+        return "ball" if name == "ball" else "cube"
+
+    def _park(self, names, x0: float, y: float, dx: float) -> None:
+        """Move scene objects out of the cameras' view, floating with gravity off (re-done at every reset)."""
+        zero = torch.zeros(1, 6, device=self.dev)
+        for k, n in enumerate(names):
+            obj = self.env.scene[n]
+            try:
+                view = obj.root_physx_view
+                view.set_disable_gravities(torch.ones(view.count, dtype=torch.uint8), torch.arange(view.count, dtype=torch.int32))
+            except Exception as e:  # without it they fall away; they are re-parked at every reset
+                if k == 0:
+                    print(f"[robosky-cell] could not disable gravity on parked objects ({e})", flush=True)
+            pose = torch.tensor([[x0 - dx * k, y, 0.3, 1.0, 0.0, 0.0, 0.0]], device=self.dev)
+            pose[:, :3] += self.origin
+            obj.write_root_pose_to_sim(pose)
+            obj.write_root_velocity_to_sim(zero)
+
+    def _layout_hi(self, seed) -> None:
+        """"hi" scene: the loose cubes at their start spots (shuffled, jittered), Novas and boxes parked."""
+        rng = random.Random(0 if seed is None else int(seed))
+        spots = list(HI_SOURCES[: len(self.parts)])
+        names = [n for n in self.parts if n != "ball"]
+        if "ball" in self.parts:  # the ball is the right arm's (the i): one of the right-hand spots
+            spots.append(spots.pop(rng.randrange(HI_RIGHT_SOURCES, len(spots))))
+            names.append("ball")
+        else:  # all cubes, all alike
+            rng.shuffle(spots)
+        z = self.table_z + self.cube_size / 2 + 0.002
+        zero = torch.zeros(1, 6, device=self.dev)
+        for name, (x, y) in zip(names, spots):
+            x, y = x + rng.uniform(-0.008, 0.008), y + rng.uniform(-0.008, 0.008)
+            pose = torch.tensor([[x, y, z, 1.0, 0.0, 0.0, 0.0]], device=self.dev)
+            pose[:, :3] += self.origin
+            self.env.scene[name].write_root_pose_to_sim(pose)
+            self.env.scene[name].write_root_velocity_to_sim(zero)
+        self._park(self.novas, -0.6, -0.9, 0.15)
+        self._park(list(BOX_OF.values()), -1.4, -1.6, 0.7)
+        self._quiet_step(40)
+
+    def _hi_cells_status(self) -> tuple[list, dict]:
+        """Which spots of the word hold a resting part of their shape: (filled flag per spot, part -> spot).
+
+        With ``hi_free`` the word may sit anywhere and at any spacing, so the squares are first
+        fitted to the cubes (translation from every cube/square pair, a few spacings).
+        """
+        held = {n for a in ("left", "right") if self.holding[a] for n in [self._nearest_part(a)[0]] if n}
+        rest = {}
+        for n in self.parts:
+            c = self._center(n)
+            if n not in held and float(c[2]) < self.table_z + self.cube_size + 0.01:
+                rest[n] = (float(c[0]), float(c[1]))
+        base = [(x, y) for _, _, x, y, _ in self.hi_cells]
+        want = [shape for *_, shape in self.hi_cells]
+        fits = [(0.0, 0.0, 1.0)]
+        if self.hi_free and rest:
+            cx = sum(x for x, _ in base) / len(base)
+            cy = sum(y for _, y in base) / len(base)
+            fits = []
+            for sc in (0.8, 0.9, 1.0, 1.1, 1.25, 1.4):
+                scaled = [(cx + (x - cx) * sc, cy + (y - cy) * sc) for x, y in base]
+                for (qx, qy) in rest.values():
+                    for (bx, by) in scaled:
+                        fits.append((qx - bx, qy - by, sc))
+        best = ([False] * len(base), {})
+        for tx, ty, sc in fits:
+            cx = sum(x for x, _ in base) / len(base)
+            cy = sum(y for _, y in base) / len(base)
+            cells = [(cx + (x - cx) * sc + tx, cy + (y - cy) * sc + ty) for x, y in base]
+            tol = HI_CELL_TOL_M * max(1.0, sc)
+            used, filled, on = set(), [], {}
+            for k, (x, y) in enumerate(cells):
+                hit = None
+                for n, (qx, qy) in rest.items():
+                    if n not in used and self._shape(n) == want[k] and math.hypot(qx - x, qy - y) <= tol:
+                        hit = n
+                        break
+                filled.append(hit is not None)
+                if hit:
+                    used.add(hit)
+                    on[hit] = k
+            if sum(filled) > sum(best[0]):
+                best = (filled, on)
+        return best
+
     def _layout_cubes(self, seed) -> None:
         """Put the cubes on the table and park the six Nova parts out of view.
 
@@ -293,18 +474,7 @@ class XTrainerIsaacBackend:
             pose[:, :3] += self.origin
             self.env.scene[name].write_root_pose_to_sim(pose)
             self.env.scene[name].write_root_velocity_to_sim(zero)
-        for k, n in enumerate(self.novas):  # parked out of the cameras' view, floating with gravity off
-            obj = self.env.scene[n]
-            try:
-                view = obj.root_physx_view
-                view.set_disable_gravities(torch.ones(view.count, dtype=torch.uint8), torch.arange(view.count, dtype=torch.int32))
-            except Exception as e:  # without it they fall away; they are re-parked at every reset
-                if k == 0:
-                    print(f"[robosky-cell] could not disable gravity on parked parts ({e})", flush=True)
-            pose = torch.tensor([[-0.6 - 0.15 * k, -0.9, 0.3, 1.0, 0.0, 0.0, 0.0]], device=self.dev)
-            pose[:, :3] += self.origin
-            obj.write_root_pose_to_sim(pose)
-            obj.write_root_velocity_to_sim(zero)
+        self._park(self.novas, -0.6, -0.9, 0.15)  # out of the cameras' view, floating with gravity off
         self._quiet_step(40)
 
     def _part_points(self, name: str) -> torch.Tensor | None:
@@ -339,7 +509,7 @@ class XTrainerIsaacBackend:
         side facing the arm. The fingertips go 1.5 cm below the rim top: one finger inside the
         bowl, one outside, the wall between them.
         """
-        if self.parts_mode == "cubes":  # cubes: straight down over the centre, fingertips 1.5 cm up
+        if self.parts_mode in ("cubes", "hi"):  # cubes: straight down over the centre, fingertips 1.5 cm up
             c = self._center(name)
             return [round(float(c[0]), 4), round(float(c[1]), 4)], round(self.grasp_z, 4)
         P = self._part_points(name)
@@ -494,10 +664,15 @@ class XTrainerIsaacBackend:
             self.key_dirs[k] = [float(best[0]), float(best[1])]
 
     def _estimate_heights(self) -> None:
-        zs = torch.stack([self._center(n)[2] for n in self.novas])  # the Nova parts rest on the table
-        self.table_z = float(zs.min()) - 0.010
+        # the Nova parts rest on the table; one thrown off it (or under it) at reset is ignored
+        zs = [float(self._center(n)[2]) for n in self.novas]
+        zs = [z for z in zs if 0.02 < z < 0.40]
+        if zs:
+            self.table_z = min(zs) - 0.010
+        elif not hasattr(self, "table_z"):
+            self.table_z = 0.109
         self.floor_z = self.table_z + 0.008   # fingertips stop 8 mm above the table
-        self.grasp_z = self.table_z + (0.015 if self.parts_mode == "cubes" else 0.018)
+        self.grasp_z = self.table_z + (0.015 if self.parts_mode in ("cubes", "hi") else 0.018)
         box_z = max(float(self._box_center(c)[2]) for c in BOX_OF)
         self.carry_z = max(self.table_z + 0.16, box_z + 0.14)
 
@@ -523,6 +698,8 @@ class XTrainerIsaacBackend:
         self._estimate_heights()
         if self.parts_mode == "cubes":
             self._layout_cubes(seed)
+        elif self.parts_mode == "hi":
+            self._layout_hi(seed)
         self._render()
         self._calibrate_keys()
 
@@ -650,12 +827,13 @@ class XTrainerIsaacBackend:
             fully = abs(float(q[g[0]])) > 0.036 and abs(float(q[g[1]])) > 0.036
             part, d = self._nearest_part(arm)
             edge_only = False
-            if part is not None and self.parts_mode == "cubes":
+            if part is not None and self.parts_mode in ("cubes", "hi"):
                 # like a contact sensor: a cube pinched off-centre (only an edge or corner) slips out
                 # on lifting, so report it and reopen instead of claiming a grasp
                 ax = self._closing_axis(arm)[:2]
                 dxy = (self._center(part) - self._tip(arm))[:2]
-                edge_only = float(torch.linalg.norm(dxy - (dxy @ ax) * ax)) > 0.015
+                # a ball pinched off its centre line squeezes out sideways: stricter than a cube
+                edge_only = float(torch.linalg.norm(dxy - (dxy @ ax) * ax)) > (0.010 if part == "ball" else 0.015)
             # "halt": the rest of the batch (lift, carry, release) assumed this grasp worked
             if edge_only and not fully:
                 self._set_grip(arm, False)
@@ -671,6 +849,21 @@ class XTrainerIsaacBackend:
         if token == "RELEASE":
             if not self.closed[arm]:
                 return {"ok": True, "msg": "gripper already open"}
+            if self.parts_mode == "hi" and self.holding[arm]:
+                # set the cube down without shoving its neighbours: open the fingers just off the
+                # cube, back up to travel height, then open fully (10 cm across; rows are 7.5 cm apart)
+                g = self.ids[arm]["grip"]
+                a = max(0.0, abs(float(self.robot.data.joint_pos[0, g[0]])) - 0.008)
+                self.q_cmd[g[0]], self.q_cmd[g[1]] = -a, a
+                self._quiet_step(40)
+                up = self.target[arm].clone()
+                up[2] = self.table_z + LOW_TRAVEL_M + 0.005  # travel height: the next goto may go anywhere
+                self._ik_to(arm, up)
+                self.target[arm] = up
+                self._set_grip(arm, False, steps=40)
+                self.closed[arm], self.holding[arm] = False, False
+                self._dirty = True
+                return {"ok": True, "msg": "cube set down; gripper opened and backed up to 8 cm"}
             self._set_grip(arm, False, steps=80)
             self.closed[arm], self.holding[arm] = False, False
             self._dirty = True
@@ -688,11 +881,13 @@ class XTrainerIsaacBackend:
             return {"ok": False, "msg": f"unsupported token {token}"}
         tgt = self.target[arm] + delta
         # at the table / at the top a further f / r is a harmless no-op, not a refusal, so
-        # "f*10 g" works from any height instead of stopping the batch before the grasp
-        if float(tgt[2]) < self.floor_z - 1e-6:
-            if float(self._tip(arm)[2]) <= self.floor_z + 0.012:
+        # "f*10 g" works from any height instead of stopping the batch before the grasp.
+        # Holding a part, the floor is where the part touches the table (not pressed into it).
+        floor = self.grasp_z + 0.003 if self.holding[arm] else self.floor_z
+        if float(tgt[2]) < floor - 1e-6:
+            if float(self._tip(arm)[2]) <= floor + 0.012:
                 return {"ok": True, "msg": f"{arm} gripper at the table"}
-            tgt[2] = self.floor_z
+            tgt[2] = floor
         if float(tgt[2]) > self.table_z + 0.40:
             return {"ok": True, "msg": f"{arm} gripper at its highest point"}
         err = self._ik_to(arm, tgt)
@@ -709,6 +904,10 @@ class XTrainerIsaacBackend:
 
     # -- observation -------------------------------------------------------------------
     def progress(self) -> dict:
+        if self.parts_mode == "hi":
+            filled, _ = self._hi_cells_status()
+            k = sum(filled)
+            return {"cells_filled": k, "cells_total": len(filled), "total": len(self.parts), "success": k == len(filled)}
         where = {n: self._in_box(n) for n in self.parts}
         ok = all(where[n] == "blue" for n in self.good) and all(where[n] == "red" for n in self.bad)
         return {
@@ -747,11 +946,23 @@ class XTrainerIsaacBackend:
             {"arm": a, "uv": _pt(uv[k]), "ground_uv": _pt(uv[k + 2]), "z_cm": arms[a]["z_cm"], "closed": self.closed[a]}
             for k, a in enumerate(("left", "right"))
         ]
-        return {
+        out = {
             "top": _u8(pol["top"]),
             "wrist": {"left": _u8(pol["left_wrist"]), "right": _u8(pol["right_wrist"])},
             "markers": markers, "arms": arms, "progress": self.progress(),
         }
+        if self.parts_mode == "hi" and not self.hi_free:
+            filled, _ = self._hi_cells_status()
+            h = self.cube_size / 2 + 0.006
+            out["targets"] = []
+            for k, (_, _, x, y, shape) in enumerate(self.hi_cells):
+                if shape == "ball":  # a circle for the dot of the i
+                    ring = [[x + h * math.cos(a * math.pi / 12), y + h * math.sin(a * math.pi / 12)] for a in range(24)]
+                else:
+                    ring = [[x - h, y - h], [x + h, y - h], [x + h, y + h], [x - h, y + h]]
+                P = torch.tensor([[cx, cy, self.table_z + 0.002] for cx, cy in ring], device=self.dev)
+                out["targets"].append({"poly": self._project(P).tolist(), "filled": bool(filled[k]), "shape": shape})
+        return out
 
     def privileged(self) -> dict:
         bases = {a: (self.robot.data.body_link_pos_w[0, self.ids[a]["base"]] - self.origin)[:2].tolist() for a in ("left", "right")}
@@ -781,7 +992,16 @@ class XTrainerIsaacBackend:
             dl = math.dist(bases["left"], b["center"])
             dr = math.dist(bases["right"], b["center"])
             box_arm[c] = "left" if dl <= dr else "right"
-        return {
+        extra = {}
+        if self.parts_mode == "hi":
+            filled, on = self._hi_cells_status()
+            extra["targets"] = [{"id": k, "cell": [c, r], "xy": [round(x, 4), round(y, 4)], "panel": self.panel_xy([x, y]),
+                                 "filled": bool(filled[k]), "arm": "left" if c < HI_LEFT_COLS else "right", "shape": shape}
+                                for k, (c, r, x, y, shape) in enumerate(self.hi_cells)]
+            for p in parts:
+                p["on_cell"] = on.get(p["name"])
+                p["shape"] = self._shape(p["name"])
+        return extra | {
             "step_m": STEP_M, "grasp_z": self.grasp_z, "carry_z": self.carry_z, "table_z": self.table_z,
             "floor_z": self.floor_z, "low_travel_z": self.table_z + LOW_TRAVEL_M,
             "key_world_dirs": self.key_dirs, "bases": bases, "boxes": boxes, "box_arm": box_arm,

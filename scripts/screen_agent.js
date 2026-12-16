@@ -113,6 +113,8 @@ async function main() {
     task,
     pointer: args["no-pointer"] ? false : screen.pointer,
     keysFirst: Boolean(args.fast || args["keys-first"]),
+    howto: args.task ? "" : st.howto || "",
+    howtoExamples: args.task ? [] : st.howto_examples || [],
     earlyPress: !args["no-early"],
     maxTurns: Number(args["max-turns"] || 150),
     timeLimitS: Number(args["time-limit"] || 1800),

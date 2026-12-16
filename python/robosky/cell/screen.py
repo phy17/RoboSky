@@ -53,8 +53,57 @@ _CJK_CANDIDATES = (
 )
 
 
-@lru_cache(maxsize=32)
+_SCALE = 1.0  # set by compose_screen(scale=...): the layout below is in 1280 x 720 units
+
+
 def font(size: int, bold: bool = False, cjk: bool = False):
+    return _font(max(1, round(size * _SCALE)), bold, cjk)
+
+
+class _Scaled:
+    """ImageDraw stand-in: draws the 1280 x 720 layout onto a canvas ``s`` times larger, so a
+    recording can be rendered at 1920 x 1080 with sharp text instead of being upscaled."""
+
+    def __init__(self, d: ImageDraw.ImageDraw, s: float):
+        self.d, self.s = d, s
+
+    def _xy(self, xy):
+        s = self.s
+        if xy and isinstance(xy[0], (tuple, list)):
+            return [(p[0] * s, p[1] * s) for p in xy]
+        return [v * s for v in xy]
+
+    def _kw(self, kw):
+        for k in ("width", "stroke_width", "radius"):
+            if kw.get(k):
+                kw[k] = max(1, round(kw[k] * self.s))
+        return kw
+
+    def line(self, xy, **kw):
+        self.d.line(self._xy(xy), **self._kw(kw))
+
+    def rectangle(self, xy, **kw):
+        self.d.rectangle(self._xy(xy), **self._kw(kw))
+
+    def rounded_rectangle(self, xy, **kw):
+        self.d.rounded_rectangle(self._xy(xy), **self._kw(kw))
+
+    def ellipse(self, xy, **kw):
+        self.d.ellipse(self._xy(xy), **self._kw(kw))
+
+    def polygon(self, xy, **kw):
+        self.d.polygon(self._xy(xy), **self._kw(kw))
+
+    def text(self, xy, text, **kw):
+        self.d.text((xy[0] * self.s, xy[1] * self.s), text, **self._kw(kw))
+
+
+def _box(b, s: float) -> tuple:
+    return tuple(round(v * s) for v in b)
+
+
+@lru_cache(maxsize=64)
+def _font(size: int, bold: bool = False, cjk: bool = False):
     paths = (_CJK_CANDIDATES if cjk else ()) + (_BOLD_CANDIDATES if bold else ()) + _FONT_CANDIDATES
     for p in paths:
         if os.path.exists(p):
@@ -74,16 +123,16 @@ def _has_cjk(text: str) -> bool:
 
 def _fit(img: np.ndarray | Image.Image, w: int, h: int) -> Image.Image:
     im = img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img, dtype=np.uint8)[..., :3])
-    return im.resize((w, h), Image.BILINEAR)
+    return im.resize((w, h), Image.BILINEAR if _SCALE == 1.0 else Image.LANCZOS)
 
 
-def _chip(d: ImageDraw.ImageDraw, x: int, y: int, label: str, value: str, color=(230, 232, 236), width: int = 228) -> None:
+def _chip(d, x: int, y: int, label: str, value: str, color=(230, 232, 236), width: int = 228) -> None:
     d.rounded_rectangle([x, y, x + width, y + 30], radius=7, fill=(36, 39, 46), outline=(70, 74, 84))
     d.text((x + 9, y + 7), label, font=font(14), fill=(150, 156, 168))
     d.text((x + width - 9, y + 6), value, font=font(15, bold=True), fill=color, anchor="ra")
 
 
-def _rulers(im: Image.Image) -> None:
+def _rulers(im: Image.Image, s: float = 1.0) -> None:
     """Grid + rulers on the TOP camera: goto coordinates, 0..1000 on both axes.
 
     x runs left -> right (labels on the bottom edge), y top -> bottom (labels on the right
@@ -91,9 +140,9 @@ def _rulers(im: Image.Image) -> None:
     """
     x0, y0, x1, y1 = TOP_BOX
     w, h = x1 - x0, y1 - y0
-    region = im.crop(TOP_BOX).convert("RGBA")
+    region = im.crop(_box(TOP_BOX, s)).convert("RGBA")
     over = Image.new("RGBA", region.size, (0, 0, 0, 0))
-    g = ImageDraw.Draw(over)
+    g = _Scaled(ImageDraw.Draw(over), s)
     for k in range(1, 10):
         X, Y = round(k * w / 10), round(k * h / 10)
         g.line([X, 0, X, h], fill=(255, 255, 255, 44 if k != 5 else 70), width=1)
@@ -103,8 +152,8 @@ def _rulers(im: Image.Image) -> None:
         X, Y = round(k * w / 20), round(k * h / 20)
         g.line([X, h - L, X, h], fill=(255, 255, 255, 230), width=2)
         g.line([w - L, Y, w, Y], fill=(255, 255, 255, 230), width=2)
-    im.paste(Image.alpha_composite(region, over).convert("RGB"), (x0, y0))
-    d = ImageDraw.Draw(im)
+    im.paste(Image.alpha_composite(region, over).convert("RGB"), _box((x0, y0), s))
+    d = _Scaled(ImageDraw.Draw(im), s)
     f = font(13, bold=True)
     for k in range(1, 10):
         X, Y = x0 + round(k * w / 10), y0 + round(k * h / 10)
@@ -115,14 +164,25 @@ def _rulers(im: Image.Image) -> None:
 
 
 def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_result: dict,
-                   keys_legend: str, banner: str = "", rulers: bool = False) -> Image.Image:
+                   keys_legend: str, banner: str = "", rulers: bool = False, scale: float = 1.0) -> Image.Image:
     """Build the 1280 x 720 cell screen from a backend observation.
 
     ``rulers=True`` (cells with the goto pointer) adds the 0..1000 rulers and grid to the TOP
     camera and shows each arm's dot position in those units in the status chips.
+    ``scale`` draws the same layout ``scale`` times larger (1.5 = 1920 x 1080, for recordings).
     """
-    im = Image.new("RGB", (SCREEN_W, SCREEN_H), (22, 24, 29))
-    d = ImageDraw.Draw(im)
+    global _SCALE
+    _SCALE = float(scale)
+    try:
+        return _compose(obs, task=task, active_arm=active_arm, step=step, last_result=last_result,
+                        keys_legend=keys_legend, banner=banner, rulers=rulers, s=float(scale))
+    finally:
+        _SCALE = 1.0
+
+
+def _compose(obs, *, task, active_arm, step, last_result, keys_legend, banner, rulers, s):
+    im = Image.new("RGB", (round(SCREEN_W * s), round(SCREEN_H * s)), (22, 24, 29))
+    d = _Scaled(ImageDraw.Draw(im), s)
 
     # task banner
     title = f"TASK: {task}"
@@ -135,10 +195,27 @@ def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_res
     x0, y0, x1, y1 = TOP_BOX
     top = obs["top"]
     th, tw = np.asarray(top).shape[:2]
-    im.paste(_fit(top, x1 - x0, y1 - y0), (x0, y0))
+    im.paste(_fit(top, round((x1 - x0) * s), round((y1 - y0) * s)), _box((x0, y0), s))
     if rulers:
-        _rulers(im)
+        _rulers(im, s)
     sx, sy = (x1 - x0) / tw, (y1 - y0) / th
+    targets = obs.get("targets", [])
+    if targets:  # spots to fill ("hi" scene: squares and a circle): tinted white with a centre cross, green once filled
+        over = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        od = _Scaled(ImageDraw.Draw(over), s)
+        for t in targets:
+            poly = [(x0 + u * sx, y0 + v * sy) for u, v in t["poly"] if u is not None and not math.isnan(u)]
+            if len(poly) < 4:
+                continue
+            if t.get("filled"):
+                od.polygon(poly, outline=(90, 220, 120, 255), width=3)
+                continue
+            od.polygon(poly, fill=(255, 255, 255, 90), outline=(255, 255, 255, 255), width=3)
+            cx, cy = sum(p[0] for p in poly) / len(poly), sum(p[1] for p in poly) / len(poly)
+            od.line([cx - 5, cy, cx + 5, cy], fill=(30, 30, 34, 255), width=2)
+            od.line([cx, cy - 5, cx, cy + 5], fill=(30, 30, 34, 255), width=2)
+        im.paste(Image.alpha_composite(im.convert("RGBA"), over).convert("RGB"))
+        d = _Scaled(ImageDraw.Draw(im), s)
     dots = {}  # arm -> its dot in goto units
     for m in obs.get("markers", []):
         p = m.get("ground_uv") if m.get("ground_uv") and m["ground_uv"][0] is not None else m["uv"]
@@ -179,7 +256,7 @@ def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_res
     wx0, wy0, wx1, wy1 = WRIST_BOX
     wrist = obs.get("wrist", {}).get(active_arm)
     if wrist is not None:
-        im.paste(_fit(wrist, wx1 - wx0, wy1 - wy0), (wx0, wy0))
+        im.paste(_fit(wrist, round((wx1 - wx0) * s), round((wy1 - wy0) * s)), _box((wx0, wy0), s))
     col = ARM_COLORS.get(active_arm, (255, 255, 255))
     d.rectangle([wx0, wy0, wx1 - 1, wy1 - 1], outline=col, width=3)
     d.text((wx0 + 10, wy0 + 6), f"WRIST CAMERA - {active_arm.upper()} arm (active)", font=font(14, bold=True),
@@ -201,8 +278,11 @@ def compose_screen(obs: dict, *, task: str, active_arm: str, step: int, last_res
         else:
             _chip(d, 1042, yy, f"{name.upper()} height", f"{a.get('z_cm', 0):.0f} cm", ARM_COLORS[name])
     yy = cy + 38 * 3
-    _chip(d, 806, yy, "In BLUE box", f"{prog.get('in_blue_box', 0)}", (120, 170, 255))
-    _chip(d, 1042, yy, "In RED box", f"{prog.get('in_red_box', 0)}", (255, 130, 120))
+    if "cells_filled" in prog:
+        _chip(d, 806, yy, "Hi spots filled", f"{prog['cells_filled']} / {prog.get('cells_total', 0)}", (255, 160, 70), width=464)
+    else:
+        _chip(d, 806, yy, "In BLUE box", f"{prog.get('in_blue_box', 0)}", (120, 170, 255))
+        _chip(d, 1042, yy, "In RED box", f"{prog.get('in_red_box', 0)}", (255, 130, 120))
     yy += 38
     done = bool(prog.get("success"))
     _chip(d, 806, yy, "Task done", "YES" if done else "no", (110, 220, 140) if done else (200, 204, 212), width=464)

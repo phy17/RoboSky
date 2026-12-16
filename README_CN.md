@@ -4,6 +4,12 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
+[![gpt-6.1-terra 只看工位屏幕，在 Isaac Lab 里用 X-Trainer 两只机械臂拼出 Hi](demo/isaac_Hi_ball_gpt61terra_preview.webp)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4)
+
+**`gpt-6.1-terra` 只看这块屏幕，用 Isaac Lab 里 X-Trainer 的两只机械臂拼出 "Hi"**：9 个方块，外加一个球当 i 上面的点，
+13 次回复全部 10 个放到位（163.5 秒，视频 4 倍速）。
+[1080p MP4（49 秒，14 MB）](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4) · 怎么跑的见下文"Hi：两只机械臂拼出 Hi"一节
+
 OpenAI 的 Skydive 和开源的 Opensky 证明了一件事：只要"看屏幕 → 决策 → 按键 → 再看"这个循环足够短，通用多模态大模型就能实时操作电脑。RoboSky 把这个循环搬到机械臂上：把机器人包装成一个 **cell（工位）**，它有一块渲染好的屏幕（相机画面、抓手标记、状态栏）和一套键盘，**一个按键就是一个动作单元**（`w/a/s/d` 平移 2 cm，`r/f` 升降，`g` 抓取，`o` 松开，`1/2` 切换左右臂）。任何能看截图、能回复按键的视觉语言模型都可以直接操作机器人，不需要针对机器人做训练。按键动作词表参考了 [Show-Harness](https://github.com/showlab/Show-Harness) 的语义动作单元，智能体循环参考了 Opensky。
 
 ```mermaid
@@ -20,6 +26,28 @@ flowchart LR
 ## 实测演示视频（`GPT-6.1 Terra` 零样本纯看屏幕操控）
 
 通用多模态大模型（`gpt-6.1-terra`）只看渲染出来的工位屏幕截图、直接输出按键批次，无需机器人微调，也不给任何特权真值坐标。
+
+### Hi：两只机械臂拼出 Hi（顶部那段视频）
+
+为这个演示专门搭的场景（`--parts_mode hi`）：桌上的白色标记拼成 "Hi"，9 个方格，加一个圆当 i 的点；9 个橙色方块和
+1 个球摆在旁边，每个都放在够得着它目标的那只手臂一侧。模型拿到的只有屏幕、任务说明和一小段操作提示。
+
+| 场景 | 策略 | 结果 | 轮数 / 按键 | 总用时 | 备注 |
+| --- | --- | :---: | :---: | :---: | --- |
+| "Hi"，9 方块 + 球（视频这次） | `gpt-6.1-terra --fast`，指点 | **10 / 10** | 13 / 331 | 163.5 秒 | 模型调用中位 2.9 秒；球试了 4 次（1 次没抓到，2 次滑落） |
+| "Hi"，9 方块 + 球，第一次尝试 | `gpt-6.1-terra --fast`，指点 | 9 / 10 | 25（上限）/ 527 | 285.1 秒 | 一个方块放错到 H 的另一格，挪的时候碰歪了旁边的；之后把列距加大到 7 cm，目标标记改成半透明并加中心十字 |
+| "HI"，10 个方块 | `gpt-6.1-terra --fast`，指点 | **10 / 10** | 12 / 286 | 150.7 秒 | |
+| "Hi"，9 方块 + 球 | 指点 oracle（特权状态） | **10 / 10** | 10 / 282 | 122.6 秒 | |
+| "HI"，10 个方块 | 指点 oracle（特权状态） | **10 / 10** | 10 / 282 | 116.4 秒 | |
+
+关于视频：模型完成之后，两只手臂是手动挪到两边的（两批按键，不算在 163.5 秒里），这样整个单词都露出来。1080p 视频是
+同一个回合重新渲染的：物理在 CPU 上跑、结果确定，所以 `scripts/replay_run.py` 用同一个种子按原顺序重放录下的按键批次，
+相机分辨率调高（`--cam_scale 2 --screen_scale 1.5`）；13 批的结果和实时运行时完全一致，每一帧都保留原来的时间点。
+
+```bash
+EXTRA="--parts_mode hi" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0    # 加 --hi_word HI 就是 10 个方块的 "HI"
+node scripts/screen_agent.js --cell http://127.0.0.1:8780 --provider openai --model gpt-6.1-terra --fast
+```
 
 ### 0. v0.3 在 Isaac Lab X-Trainer 上：2 个方块，2 次回复，26 秒（原来 82 秒）
 
@@ -201,7 +229,7 @@ python/robosky/           probe.py, rgb_perception.py, sweep_planner.py（支撑
 src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
                           stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
 backend/                  xtrainer_cell_server.py（Isaac Lab），mock_robot_server.py（2x2 重试模拟）
-scripts/                  run_cell.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+scripts/                  run_cell.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
 demo/                     实录 Isaac Lab 与零 GPU 模拟器演示视频及 README 动态预览 GIF
 prompts/                  opensky_cell_operator.md（用 Opensky 桌面应用操作 cell）
 python/tests/, test/      Python 和 Node 测试

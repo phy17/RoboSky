@@ -66,8 +66,83 @@ class OraclePolicy {
    * followed by the carry in the same batch when it fits. A missed grasp stops the batch in
    * the cell; the next plan sees the part still on the table and tries again.
    */
+  /**
+   * "hi" scene (privileged.targets = squares to fill): pick the loose cube nearest an arm that
+   * still has squares to fill, lift it to travel height, goto the square, set it down (f*10 o).
+   * Each arm fills its own half of the word; the arms home ("h") before the other one starts
+   * so they never meet over the letters.
+   */
+  planTargets(st) {
+    const P = st.privileged;
+    const arms = st.arms;
+    const step = P.step_m;
+    const keys = [];
+    const rep = (k, n) => {
+      for (let i = 0; i < Math.min(n, MAX_REPEAT); i++) keys.push(k);
+    };
+    const select = (arm) => {
+      if (st.active_arm !== arm) keys.push(arm === "left" ? "1" : "2");
+    };
+    const lowZ = P.low_travel_z;
+    const finish = (say) => ({ say, keys: keys.join(" "), done: false });
+    const open = P.targets.filter((t) => !t.filled);
+    if (open.length === 0) return { say: "Hi is complete", keys: "", done: true };
+    const other = (a) => (a === "left" ? "right" : "left");
+    const raiseTo = (arm, z) => {
+      if (arms[arm].ee[2] < z - 1e-6) rep("r", Math.ceil((z - arms[arm].ee[2]) / step - 1e-6));
+    };
+    const place = (arm, say, shape) => {
+      const fits = open.filter((t) => !shape || !t.shape || t.shape === shape);
+      const mine = fits.filter((t) => t.arm === arm);
+      const pool = mine.length ? mine : fits.length ? fits : open;
+      let t = pool[0];
+      for (const c of pool) if (dist2(arms[arm].ee, c.xy) < dist2(arms[arm].ee, t.xy)) t = c;
+      keys.push(this._goto(t.panel));
+      rep("f", 10);
+      keys.push("o");
+      return finish(`${say}${say ? ", " : ""}${arm}: set the ${shape || "part"} on spot ${t.id} (${t.cell})`);
+    };
+
+    // 1) an arm that holds a cube sets it on its nearest open square
+    for (const arm of ["left", "right"]) {
+      if (!arms[arm].holding) continue;
+      const held = P.parts.find((q) => q.held_by === arm);
+      select(arm);
+      raiseTo(arm, lowZ);
+      return place(arm, "", held && held.shape);
+    }
+
+    // 2) the arm with open squares (the active one first) picks its nearest loose cube
+    const needed = (q) => open.some((t) => !t.shape || t.shape === q.shape);
+    const loose = P.parts.filter((p) => p.on_cell == null && !p.held_by && needed(p) && (this.attempts.get(p.id) || 0) < 8);
+    if (loose.length === 0) return { say: "no loose cube left", keys: "", done: true };
+    const order = [st.active_arm, other(st.active_arm)];
+    const arm = order.find((a) => open.some((t) => t.arm === a)) || st.active_arm;
+    const side = (p) => (Math.abs(p.xy[0] - P.bases[arm][0]) <= Math.abs(p.xy[0] - P.bases[other(arm)][0]));
+    const cands = loose.filter(side).length ? loose.filter(side) : loose;
+    let p = cands[0];
+    for (const c of cands) if (dist2(arms[arm].ee, c.xy) < dist2(arms[arm].ee, p.xy)) p = c;
+    // the other arm out of the way (it may hover over the letters after its last cube)
+    const homeOther = arms[other(arm)].ee[1] > P.home_tip[other(arm)][1] + 0.03 || arms[other(arm)].ee[2] < P.home_tip[other(arm)][2] - 0.05
+      || Math.abs(arms[other(arm)].ee[0] - P.home_tip[other(arm)][0]) > 0.05;
+    const homed = homeOther && !arms[other(arm)].holding;
+    if (homed) keys.push("h");
+    select(arm);
+    if (arms[arm].gripper === "CLOSED") keys.push("o");
+    if (!homed) raiseTo(arm, lowZ);
+    const g = p.grasp && p.grasp[arm];
+    keys.push(this._goto(g && g.panel ? g.panel : p.panel));
+    rep("f", 10);
+    keys.push("g");
+    rep("r", Math.ceil((lowZ - P.grasp_z) / step - 1e-6));
+    this.attempts.set(p.id, (this.attempts.get(p.id) || 0) + 1);
+    if (keys.length + 12 <= MAX_KEYS_PER_BATCH) return place(arm, `${arm}: pick ${p.shape || "part"} #${p.id}`, p.shape);
+    return finish(`${arm}: pick ${p.shape || "part"} #${p.id}`);
+  }
+
   planPointer(st) {
     const P = st.privileged;
+    if (P.targets) return this.planTargets(st);
     const arms = st.arms;
     const step = P.step_m;
     const keys = [];

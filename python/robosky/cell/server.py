@@ -54,8 +54,10 @@ POINTER_LEGEND = LEGEND + "   goto(x,y) / click: move the dot there"
 
 class CellRuntime:
     def __init__(self, backend, task: str | None = None, human_override_s: float = 3.0,
-                 jpeg_quality: int = 82, trace_path: str | None = None, record_dir: str | None = None):
+                 jpeg_quality: int = 82, trace_path: str | None = None, record_dir: str | None = None,
+                 screen_scale: float = 1.0):
         self.backend = backend
+        self.screen_scale = screen_scale  # 1.5 = draw the screen at 1920 x 1080 (sharper recordings)
         self.task = task or getattr(backend, "task", "")
         self.human_override_s = human_override_s
         self.jpeg_quality = jpeg_quality
@@ -142,11 +144,13 @@ class CellRuntime:
         banner = "TASK DONE" if prog.get("success") else ("E-STOP" if self.estopped else "")
         im = compose_screen(obs, task=self.task, active_arm=self.active_arm, step=self.step,
                             last_result=self.last_result, keys_legend=self.legend, banner=banner,
-                            rulers=self.pointer)
+                            rulers=self.pointer, scale=self.screen_scale)
         frame = encode_jpeg(im, self.jpeg_quality)
         state = {
             "version": self.version + 1,
             "task": self.task,
+            "howto": getattr(self.backend, "howto", ""),
+            "howto_examples": getattr(self.backend, "howto_examples", []),
             "backend": getattr(self.backend, "name", type(self.backend).__name__),
             "step": self.step,
             "active_arm": self.active_arm,

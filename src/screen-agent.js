@@ -93,8 +93,9 @@ Set "done": true (with empty keys) only when the "Task done" chip shows YES.`;
 }
 
 /** Prompt for cells with the goto pointer: travel and align by pointing, keys for corrections. */
-function pointerPrompt(task, keysFirst) {
+function pointerPrompt(task, keysFirst, howto = "", howtoExamples = []) {
   const ex = (say, keys, done) => example(keysFirst, say, keys, done);
+  if (howto) return pointerPromptWithHowto(task, keysFirst, howto, howtoExamples);
   return `You operate a two-arm robot by LOOKING AT ITS SCREEN and using its KEYBOARD and MOUSE, like playing a game.
 
 TASK: ${task}
@@ -159,8 +160,30 @@ ${replyFormat(keysFirst)}
 Set "done": true (with empty keys) only when the "Task done" chip shows YES.`;
 }
 
-function systemPrompt(task, { pointer = false, keysFirst = false } = {}) {
-  return pointer ? pointerPrompt(task, keysFirst) : keysOnlyPrompt(task, keysFirst);
+/**
+ * The pointer prompt for a cell whose task is not sorting into boxes (e.g. the Isaac "hi"
+ * scene): the screen and action sections are shared, the procedure and examples come from the
+ * cell (/api/state howto, howto_examples).
+ */
+function pointerPromptWithHowto(task, keysFirst, howto, howtoExamples) {
+  const ex = (say, keys, done) => example(keysFirst, say, keys, done);
+  const base = pointerPrompt(task, keysFirst);
+  const head = base.slice(0, base.indexOf("HOW TO SORT A PART"));
+  const rules = base.slice(base.indexOf("RULES\n"), base.indexOf("EXAMPLES OF GOOD REPLIES"));
+  const examples = howtoExamples.map(([say, keys]) => ex(say, keys));
+  examples.push(ex("Every part of the task is finished and Task done shows YES.", "", true));
+  return `${head.replace("the number\n  of parts in each box, and", "the task's progress, and")}HOW TO DO THIS TASK
+${howto}
+
+${rules.replace('  "r*9" after a grasp takes care of this.\n', "")}EXAMPLES OF GOOD REPLIES (the coordinates depend on what you see)
+${examples.join("\n")}
+
+${replyFormat(keysFirst)}
+Set "done": true (with empty keys) only when the "Task done" chip shows YES.`;
+}
+
+function systemPrompt(task, { pointer = false, keysFirst = false, howto = "", howtoExamples = [] } = {}) {
+  return pointer ? pointerPrompt(task, keysFirst, howto, howtoExamples) : keysOnlyPrompt(task, keysFirst);
 }
 
 function turnText({ turn, history, warnings }) {
@@ -173,7 +196,7 @@ function turnText({ turn, history, warnings }) {
 }
 
 class ScreenAgent {
-  constructor({ screen, policy, task, maxTurns = 150, timeLimitS = 1800, maxFailures = 6, guard, onEvent, tracePath, frameDir, pointer, keysFirst = false, earlyPress = true } = {}) {
+  constructor({ screen, policy, task, maxTurns = 150, timeLimitS = 1800, maxFailures = 6, guard, onEvent, tracePath, frameDir, pointer, keysFirst = false, earlyPress = true, howto = "", howtoExamples = [] } = {}) {
     this.screen = screen;
     this.policy = policy;
     this.task = task;
@@ -188,6 +211,8 @@ class ScreenAgent {
     this.pointer = pointer !== undefined ? Boolean(pointer) : Boolean(screen && screen.pointer);
     this.keysFirst = Boolean(keysFirst);
     this.earlyPress = Boolean(earlyPress);
+    this.howto = howto || "";
+    this.howtoExamples = howtoExamples || [];
     this.stopped = false;
   }
 
@@ -214,7 +239,7 @@ class ScreenAgent {
   async run() {
     const t0 = Date.now();
     const history = [];
-    const system = systemPrompt(this.task, { pointer: this.pointer, keysFirst: this.keysFirst });
+    const system = systemPrompt(this.task, { pointer: this.pointer, keysFirst: this.keysFirst, howto: this.howto, howtoExamples: this.howtoExamples });
     const totals = { turns: 0, keys: 0, modelMs: 0, captureMs: 0, pressMs: 0, failures: 0, parseErrors: 0, earlyTurns: 0 };
     let prevHash = null;
     let lastKeys = [];

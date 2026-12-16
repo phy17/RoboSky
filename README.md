@@ -8,6 +8,12 @@
 [![Node.js >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
+[![gpt-6.1-terra spells "Hi" with two X-Trainer arms in Isaac Lab, looking only at the cell screen](demo/isaac_Hi_ball_gpt61terra_preview.webp)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4)
+
+**`gpt-6.1-terra` spells "Hi" with the two X-Trainer arms in Isaac Lab, seeing only this screen**: 9 cubes, and
+a ball for the dot of the i, all 10 placed in 13 replies (163.5 s, shown at 4x).
+[1080p MP4 (49 s, 14 MB)](demo/isaac_Hi_ball_gpt61terra_x4_1080p.mp4) · [how it was run](#hi-two-arms-spell-hi-the-video-at-the-top)
+
 OpenAI's Skydive and its open-source counterpart Opensky showed that a general multimodal model can
 drive a computer in real time if the loop is short: look at the screen, decide, press, look again.
 RoboSky applies that loop to robot arms. The robot is exposed as a **cell**: a rendered screen
@@ -31,6 +37,31 @@ flowchart LR
 ## Live demos (`GPT-6.1 Terra`, zero-shot screen-only control)
 
 A general multimodal model (`gpt-6.1-terra`) receives only the rendered cell screenshot and replies with key batches—no robot fine-tuning, no privileged coordinates.
+
+### Hi: two arms spell "Hi" (the video at the top)
+
+A scene made for this demo (`--parts_mode hi`): white marks on the table spell "Hi", 9 squares plus a circle for
+the dot of the i. Nine orange cubes and one ball lie beside them, each on the side of the arm that can reach its
+mark. The model gets the screen, the task line and a short how-to, nothing else.
+
+| Scene | Policy | Result | Turns / keys | Wall time | Note |
+| --- | --- | :---: | :---: | :---: | --- |
+| "Hi", 9 cubes + ball (the video) | `gpt-6.1-terra --fast`, pointer | **10 / 10** | 13 / 331 | 163.5 s | median model call 2.9 s; the ball took 4 tries (1 missed grasp, 2 slips) |
+| "Hi", 9 cubes + ball, first attempt | `gpt-6.1-terra --fast`, pointer | 9 / 10 | 25 (limit) / 527 | 285.1 s | a cube went onto the wrong square of the H and the fix-up bumped a neighbor; since then the columns are 7 cm apart and the marks are see-through with a center cross |
+| "HI", 10 cubes | `gpt-6.1-terra --fast`, pointer | **10 / 10** | 12 / 286 | 150.7 s | |
+| "Hi", 9 cubes + ball | pointer oracle (privileged state) | **10 / 10** | 10 / 282 | 122.6 s | |
+| "HI", 10 cubes | pointer oracle (privileged state) | **10 / 10** | 10 / 282 | 116.4 s | |
+
+About the video: after the model had finished, the two arms were moved aside by hand (two key batches, not part
+of the 163.5 s) so the whole word is visible. The 1080p video is the same episode rendered again: physics runs on
+the CPU and is deterministic, so `scripts/replay_run.py` replays the recorded key batches on the same seed with
+sharper cameras (`--cam_scale 2 --screen_scale 1.5`); all 13 batches gave the same result as in the live run, and
+every frame keeps its original time.
+
+```bash
+EXTRA="--parts_mode hi" bash scripts/run_xtrainer_cell.sh <gpu> 8780 0    # add --hi_word HI for the 10-cube "HI"
+node scripts/screen_agent.js --cell http://127.0.0.1:8780 --provider openai --model gpt-6.1-terra --fast
+```
 
 ### 0. v0.3 on Isaac Lab X-Trainer: 2 cubes in 2 replies, 26 s (was 82 s)
 
@@ -258,7 +289,7 @@ python/robosky/           probe.py, rgb_perception.py, sweep_planner.py (support
 src/                      screen-agent.js, cell-screens.js, cell-keys.js, vlm-client.js, oracle-policy.js
                           stream-session.js, safety-guard.js, robot-*.js, support-probe-client.js
 backend/                  xtrainer_cell_server.py (Isaac Lab), mock_robot_server.py (2x2 retry mock)
-scripts/                  run_cell.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
+scripts/                  run_cell.py, screen_agent.js, bench_sim.js, run_xtrainer_cell.sh, make_video.py, replay_run.py, bench_realtime.js, diag_xtrainer_*.py, demo_cli.js
 demo/                     recorded Isaac Lab & zero-GPU sorting videos + animated README previews
 prompts/                  opensky_cell_operator.md (drive the cell with the Opensky desktop app)
 python/tests/, test/      Python and Node tests
